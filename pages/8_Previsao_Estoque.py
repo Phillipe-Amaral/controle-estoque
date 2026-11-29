@@ -15,8 +15,9 @@ SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
 
 STATUS_INSTALADO  = {'Ativo', 'Instalado com Pend.', 'Instalado com Pendência'}
-STATUS_A_EXECUTAR = {'Atribuído', 'Implantação em andamento', 'Agendado'}
-STATUS_SUSPENSO   = {'Impedido', 'Cancelado'}
+STATUS_A_EXECUTAR = {'Circuito com Contrato Fechado', 'Atribuído',
+                     'Implantação em andamento', 'Agendado'}
+STATUS_SUSPENSO   = {'Impedido', 'Cancelado', 'Suspenso', 'Em Reforma'}
 
 FASE_RAW_EXCLUIR    = {'PROJETO KONEKTA - ESCOLAS MA'}
 FABRICANTE_EXCLUIR  = {'BITNET'}
