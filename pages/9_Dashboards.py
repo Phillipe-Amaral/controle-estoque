@@ -65,16 +65,30 @@ sb = get_client()
 FASE_ALIAS = {"4.2 Adicional": "4.2 ADICIONAL", "4.2 adicional": "4.2 ADICIONAL"}
 FASE_TO_LABEL = {"4.1": "Fase 4.1", "4.2": "Fase 4.2", "4.2 ADICIONAL": "Fase 4.2 Ad.", "5.0": "Fase 5.0"}
 
+_CONSUMO_IDS: set | None = None
+_CONSUMO_KEYWORDS = {"CABO", "ORGANIZADOR", "BANDEJA"}
+
+def _get_consumo_ids():
+    global _CONSUMO_IDS
+    if _CONSUMO_IDS is None:
+        r = sb.table("itens").select("id,nome").execute()
+        _CONSUMO_IDS = {
+            i["id"] for i in (r.data or [])
+            if any(k in str(i.get("nome","")).upper() for k in _CONSUMO_KEYWORDS)
+        }
+    return _CONSUMO_IDS
+
 @st.cache_data(ttl=600)
 def carregar_estoque_ri():
-    """Calcula investimento total em RI por fase (compras recebidas × valor unitário)."""
+    """Retorna {label: {'consumo': float, 'revenda': float, 'total': float}} por fase."""
+    consumo_ids = _get_consumo_ids()
     rows, offset = [], 0
     while True:
-        r = sb.table("compras").select("fase,qtd_recebida,valor_unitario").range(offset, offset+999).execute()
+        r = sb.table("compras").select("fase,item_id,qtd_recebida,valor_unitario").range(offset, offset+999).execute()
         rows.extend(r.data)
         if len(r.data) < 1000: break
         offset += 1000
-    result = {}
+    result: dict[str, dict] = {}
     for rec in rows:
         fase = str(rec.get("fase") or "").strip()
         fase = FASE_ALIAS.get(fase, fase)
@@ -84,7 +98,14 @@ def carregar_estoque_ri():
             qtd = float(rec.get("qtd_recebida") or 0)
             vu  = float(rec.get("valor_unitario") or 0)
             if qtd > 0 and vu > 0:
-                result[label] = result.get(label, 0) + qtd * vu
+                val = qtd * vu
+                if label not in result:
+                    result[label] = {"consumo": 0.0, "revenda": 0.0, "total": 0.0}
+                if rec.get("item_id") in consumo_ids:
+                    result[label]["consumo"] += val
+                else:
+                    result[label]["revenda"] += val
+                result[label]["total"] += val
         except: pass
     return result
 
@@ -300,22 +321,42 @@ with tab_geral:
         fase_sel_labels = {FASE_TO_LABEL.get(f, f) for f in fases_sel}
         fase_sel_labels.add("Fase 4.2 Ad.") if "4.2 ADICIONAL" in fases_sel else None
         fases_est = [k for k in label_order if k in estoque_ri and k in fase_sel_labels]
-        vals_est  = [estoque_ri[k] for k in fases_est]
-        cores_est = [list(FASE_CORES.values())[label_order.index(k)] for k in fases_est]
+        vals_consumo = [estoque_ri[k]["consumo"] for k in fases_est]
+        vals_revenda  = [estoque_ri[k]["revenda"]  for k in fases_est]
+        vals_total    = [estoque_ri[k]["total"]    for k in fases_est]
 
-        fig_est = go.Figure(go.Bar(
-            x=fases_est,
-            y=vals_est,
-            marker_color=cores_est,
-            text=[brl(v, milhoes=True) for v in vals_est],
-            textposition="outside",
-            textfont=dict(size=11, family="Segoe UI"),
-        ))
-        base_layout(fig_est, "Investimento em Estoque de RI por Fase", height=340, showlegend=False)
+        fig_est = go.Figure()
+        fig_est.add_bar(
+            name="Consumo (cabo, org., bandeja)",
+            x=fases_est, y=vals_consumo,
+            marker_color="#78909C",
+            text=[brl(v, milhoes=True) for v in vals_consumo],
+            textposition="inside",
+            textfont=dict(size=10, color="white", family="Segoe UI"),
+        )
+        fig_est.add_bar(
+            name="Revenda (AP, roteador, switch...)",
+            x=fases_est, y=vals_revenda,
+            marker_color=TEAL,
+            text=[brl(v, milhoes=True) for v in vals_revenda],
+            textposition="inside",
+            textfont=dict(size=10, color="white", family="Segoe UI"),
+        )
+        # Anotação com total no topo de cada barra
+        for lbl, tot in zip(fases_est, vals_total):
+            fig_est.add_annotation(
+                x=lbl, y=tot,
+                text=f"<b>{brl(tot, milhoes=True)}</b>",
+                showarrow=False,
+                yshift=8,
+                font=dict(size=11, family="Segoe UI"),
+            )
+        fig_est.update_layout(barmode="stack")
+        base_layout(fig_est, "Investimento em Estoque de RI por Fase", height=360)
         fig_est.update_yaxes(tickformat=".2s", tickprefix="R$ ")
         fig_est.add_annotation(
             text="Fonte: compras recebidas × valor unitário · atualizado em tempo real",
-            xref="paper", yref="paper", x=1, y=-0.08,
+            xref="paper", yref="paper", x=1, y=-0.10,
             showarrow=False, font=dict(size=9, color=SLATE), xanchor="right",
         )
         st.plotly_chart(fig_est, use_container_width=True)
@@ -419,10 +460,10 @@ with tab_geral:
     st.markdown("---")
     st.markdown("#### Equipamentos RI — Adquirido × Consumido × A instalar")
 
-    _est = carregar_estoque_ri()  # {label: valor}
+    _est = carregar_estoque_ri()  # {label: {consumo, revenda, total}}
     # Reverse label→fase
     _label_to_fase = {v2: k for k, v2 in FASE_TO_LABEL.items()}
-    _adq_fase = {_label_to_fase.get(lbl, lbl): val for lbl, val in _est.items()}
+    _adq_fase = {_label_to_fase.get(lbl, lbl): d["total"] for lbl, d in _est.items()}
 
     # Consumido = custo_equip_cmv de escolas com RI instalada
     _df_inst = df[df["data_inst_ri"].notna() & (df["custo_equip_cmv"] > 0)]
