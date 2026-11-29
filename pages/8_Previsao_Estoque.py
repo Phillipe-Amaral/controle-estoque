@@ -14,10 +14,12 @@ aplicar_tema()
 SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
 
-STATUS_INSTALADO  = {'Ativo', 'Instalado'}
-STATUS_A_INSTALAR = {'Circuito com Contrato Fechado', 'Agendado',
-                     'Implantação em andamento', 'Instalado com Pendência'}
-STATUS_SUSPENSO   = {'Em Reforma', 'Cancelado', 'Suspenso'}
+STATUS_INSTALADO  = {'Ativo', 'Instalado com Pend.', 'Instalado com Pendência'}
+STATUS_A_EXECUTAR = {'Atribuído', 'Implantação em andamento', 'Agendado'}
+STATUS_SUSPENSO   = {'Impedido', 'Cancelado'}
+
+FASE_RAW_EXCLUIR    = {'PROJETO KONEKTA - ESCOLAS MA'}
+FABRICANTE_EXCLUIR  = {'BITNET'}
 
 _FASE_MAP_5 = {'4.3','4.4','4.5','4.6','4.7','4.8','4.9'}
 
@@ -52,6 +54,11 @@ def _load_all(table, select='*'):
 def load_circuitos():
     df = _load_all('circuitos_ri')
     if df.empty: return df
+    # Excluir Konekta e BITNET
+    if 'fase_raw' in df.columns:
+        df = df[~df['fase_raw'].str.upper().str.strip().isin(FASE_RAW_EXCLUIR)]
+    if 'fabricante' in df.columns:
+        df = df[~df['fabricante'].fillna('').str.upper().str.strip().isin(FABRICANTE_EXCLUIR)]
     df['fase'] = df['fase_raw'].apply(_norm_fase)
     for c in ['kit_plan','aps_plan','kit_impl','aps_impl']:
         df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0)
@@ -132,7 +139,7 @@ def load_saldo():
 # ─────────────────────────────────────────────────────────────────────────────
 def calc_desvio(df_circ):
     """σ e bias de desvio entre APs planejados vs. implementados por fase."""
-    inst = df_circ[df_circ['situacao'] == 'Instalado'].copy()
+    inst = df_circ[df_circ['status'].isin(STATUS_INSTALADO)].copy()
     inst = inst[(inst['kit_plan'] > 0) & (inst['kit_impl'] > 0)]
     inst['total_plan'] = inst['kit_plan'] + inst['aps_plan']
     inst['total_impl'] = inst['kit_impl'] + inst['aps_impl']
@@ -157,8 +164,8 @@ FUNCAO_CANONICAL = {
 FUNCOES_VARIAVEIS = {'AP', 'AP OUTDOOR', 'INJETOR', 'CABO'}
 
 def calc_previsao(df_circ, df_exec, df_topo, desvio):
-    """Consumo previsto por parceiro × item para escolas 'A Instalar'."""
-    a_inst = df_circ[df_circ['situacao'] == 'A Instalar'].copy()
+    """Consumo previsto por parceiro × item para escolas a executar (Atribuído/Agendado/Implantação em andamento)."""
+    a_inst = df_circ[df_circ['status'].isin(STATUS_A_EXECUTAR)].copy()
 
     # Preenche parceiro/kit ausentes com dados da Execução
     faltam = a_inst['parceiro'].isna() | a_inst['parceiro'].str.strip().isin(['','nan'])
@@ -289,9 +296,9 @@ st.markdown("## 🌐 Visão Consolidada por Fase")
 cons = []
 for fase, grp in df_f.groupby('fase'):
     tot  = len(grp)
-    inst = int(grp['situacao'].eq('Instalado').sum())
-    ains = int(grp['situacao'].eq('A Instalar').sum())
-    susp = int(grp['situacao'].eq('Suspenso').sum())
+    inst = int(grp['status'].isin(STATUS_INSTALADO).sum())
+    ains = int(grp['status'].isin(STATUS_A_EXECUTAR).sum())
+    susp = int(grp['status'].isin(STATUS_SUSPENSO).sum())
     out  = tot - inst - ains - susp
     cons.append({'Fase': fase, 'Contratadas': tot, 'Instaladas': inst,
                  'A Executar': ains, 'Suspensas': susp, 'Outros': out,
@@ -471,7 +478,7 @@ else:
 # ─────────────────────────────────────────────────────────────────────────────
 st.markdown("## 🏫 Escolas a Executar por Parceiro")
 
-df_ai = df_f[df_f['situacao'] == 'A Instalar'].copy()
+df_ai = df_f[df_f['status'].isin(STATUS_A_EXECUTAR)].copy()
 if sel_parc: df_ai = df_ai[df_ai['parceiro'].isin(sel_parc)]
 
 if df_ai.empty:
