@@ -1,4 +1,4 @@
-import sys, pathlib, re
+import sys, pathlib, re, io
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 import streamlit as st
 import pandas as pd
@@ -7,6 +7,30 @@ import plotly.express as px
 import plotly.graph_objects as go
 from supabase import create_client
 from utils.tema_iuh import aplicar_tema, sidebar_logo, page_header
+
+def _br(v):
+    """Formata número em padrão brasileiro: 1.234.567,89"""
+    try:
+        if pd.isna(v): return ''
+        s = f"{float(v):,.0f}"
+        return s.replace(',', 'X').replace('.', ',').replace('X', '.')
+    except Exception:
+        return str(v)
+
+def _brl(v):
+    """Formata valor monetário em padrão brasileiro: R$ 1.234.567"""
+    try:
+        if pd.isna(v): return ''
+        s = f"{float(v):,.0f}"
+        return 'R$ ' + s.replace(',', 'X').replace('.', ',').replace('X', '.')
+    except Exception:
+        return str(v)
+
+def _to_xlsx(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine='openpyxl') as writer:
+        df.to_excel(writer, index=False)
+    return buf.getvalue()
 
 st.set_page_config(page_title="Previsão de Estoque | IUH Digital", page_icon="📦", layout="wide")
 aplicar_tema()
@@ -503,28 +527,30 @@ if not df_visao.empty:
         agg_item['saldo_qtd'] = agg_item['qtd_adquirida'] - agg_item['qtd_baixada']
         agg_item['saldo_valor'] = agg_item['valor_adquirido'] - agg_item['valor_baixado']
         fmt_item = {
-            'qtd_adquirida':'{:,.0f}','qtd_baixada':'{:,.0f}','qtd_a_executar':'{:,.0f}','saldo_qtd':'{:,.0f}',
-            'valor_adquirido':'R$ {:,.0f}','valor_baixado':'R$ {:,.0f}',
-            'valor_a_executar':'R$ {:,.0f}','saldo_valor':'R$ {:,.0f}',
+            'qtd_adquirida': _br, 'qtd_baixada': _br, 'qtd_a_executar': _br, 'saldo_qtd': _br,
+            'valor_adquirido': _brl, 'valor_baixado': _brl,
+            'valor_a_executar': _brl, 'saldo_valor': _brl,
         }
         def _fs(val):
             if val == '🔴 Falta': return 'background-color:#ffe0e0'
             if val == '🟡 Risco': return 'background-color:#fff8cc'
             return 'background-color:#e0ffe0'
-        st.dataframe(
-            agg_item[['fase','funcao','qtd_adquirida','qtd_baixada','saldo_qtd','qtd_a_executar',
-                       'valor_adquirido','valor_baixado','saldo_valor','valor_a_executar','farol']]
-            .rename(columns={
+        tbl_item = agg_item[['fase','funcao','qtd_adquirida','qtd_baixada','saldo_qtd','qtd_a_executar',
+                       'valor_adquirido','valor_baixado','saldo_valor','valor_a_executar','farol']].rename(columns={
                 'fase':'Fase','funcao':'Item','qtd_adquirida':'Qtd Adquirida',
                 'qtd_baixada':'Qtd Consumida','saldo_qtd':'Saldo Qtd','qtd_a_executar':'A Consumir Qtd',
                 'valor_adquirido':'Valor Adquirido','valor_baixado':'Valor Consumido',
                 'saldo_valor':'Saldo Valor','valor_a_executar':'A Consumir Valor','farol':'Farol'
-            }).style.format(fmt_item).map(_fs, subset=['Farol']),
+            })
+        st.dataframe(
+            tbl_item.style.format(fmt_item).map(_fs, subset=['Farol']),
             use_container_width=True, hide_index=True, height=500
         )
-        st.download_button("⬇️ Exportar saldo por item (.csv)",
-            data=agg_item.to_csv(index=False).encode('utf-8'),
-            file_name="saldo_fase_item.csv", mime='text/csv', key='dl_item')
+        st.download_button("⬇️ Exportar saldo por item (.xlsx)",
+            data=_to_xlsx(tbl_item),
+            file_name="saldo_fase_item.xlsx",
+            mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            key='dl_item')
 
     # Visão resumida por Fase (soma)
     with st.expander("🔎 Resumo por Fase (consolidado)", expanded=False):
@@ -535,8 +561,8 @@ if not df_visao.empty:
             lambda r: '🔴 Falta' if r['qtd_final'] < 0
             else ('🟡 Sobra' if r['qtd_a_executar'] > 0 and r['qtd_final'] > r['qtd_a_executar'] * 0.30
                   else '🟢 Adequado'), axis=1)
-        fmt_r = {c: 'R$ {:,.0f}' for c in num_cols if 'valor' in c}
-        fmt_r.update({c: '{:,.0f}' for c in num_cols if 'valor' not in c})
+        fmt_r = {c: _brl for c in num_cols if 'valor' in c}
+        fmt_r.update({c: _br for c in num_cols if 'valor' not in c})
         st.dataframe(
             agg_fase.rename(columns={
                 'fase':'Fase','qtd_prevista':'Qtd Prevista','qtd_adquirida':'Qtd Adquirida',
@@ -559,10 +585,10 @@ if not df_visao.empty:
             'qtd_final':'Qtd Final','valor_final':'Valor Final','farol':'Farol',
             'vu_medio':'VU Médio'
         })
-        num_dv = {c: 'R$ {:,.2f}' for c in ['Valor Adquirido','Valor Baixado','Saldo Valor',
+        num_dv = {c: _brl for c in ['Valor Adquirido','Valor Baixado','Saldo Valor',
                                               'A Exec Valor','Valor Final']}
-        num_dv['VU Médio'] = 'R$ {:,.4f}'
-        num_dv.update({c: '{:,.0f}' for c in ['Qtd Prevista','Qtd Adquirida','Qtd Baixada',
+        num_dv['VU Médio'] = _brl
+        num_dv.update({c: _br for c in ['Qtd Prevista','Qtd Adquirida','Qtd Baixada',
                                                 'Saldo Qtd','A Exec Qtd','Qtd Final']})
 
         def _farol_style(val):
@@ -575,9 +601,10 @@ if not df_visao.empty:
             show_dv.style.format(num_dv).map(_farol_style, subset=['Farol']),
             use_container_width=True, hide_index=True, height=500
         )
-        st.download_button("⬇️ Exportar (.csv)",
-            data=dv.to_csv(index=False).encode('utf-8'),
-            file_name="visao_fase_uf.csv", mime='text/csv')
+        st.download_button("⬇️ Exportar (.xlsx)",
+            data=_to_xlsx(show_dv),
+            file_name="visao_fase_uf.xlsx",
+            mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 else:
     st.info("Dados de visão fase×UF não disponíveis.")
 
@@ -732,9 +759,11 @@ else:
         use_container_width=True, hide_index=True, height=480,
     )
 
-    st.download_button("⬇️ Exportar (.csv)",
-        data=farol_show[cols].rename(columns=rename).to_csv(index=False).encode('utf-8'),
-        file_name="previsao_estoque.csv", mime='text/csv')
+    _prev_df = farol_show[cols].rename(columns=rename)
+    st.download_button("⬇️ Exportar (.xlsx)",
+        data=_to_xlsx(_prev_df),
+        file_name="previsao_estoque.xlsx",
+        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
     # Top déficits
     faltas = farol[farol['Status']=='🔴 Falta'].copy()
