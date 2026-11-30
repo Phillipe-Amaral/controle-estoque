@@ -643,7 +643,8 @@ with tab_geral:
 
     _FASE_IDX = {f: i for i, f in enumerate(FASE_ORDER)}
 
-    # Custo de equipamento via FIFO (compras reais) — mais preciso que custo_equip_cmv
+    # Receita × Custo usa dados de financeiro_inep (mesmo universo de escolas faturadas)
+    # FIFO é carregado aqui para o gráfico de Equipamentos RI abaixo
     _adq_rc_fifo, _cons_rc_fifo = carregar_equipamentos_fifo()
 
     df_rc = (
@@ -653,13 +654,9 @@ with tab_geral:
             rec_servico      = ("rec_serv_ri_real", "sum"),
             rec_mercadoria   = ("rec_equip_ri_real", "sum"),
             custo_servico    = ("custo_serv_ri",     "sum"),
-            custo_mercadoria = ("custo_equip_cmv",   "sum"),  # substituído abaixo pelo FIFO
+            custo_mercadoria = ("custo_equip_cmv",   "sum"),
         )
         .reset_index()
-    )
-    # Substitui custo_equip_cmv pelo custo FIFO calculado a partir de compras reais
-    df_rc["custo_mercadoria"] = df_rc["fase"].map(
-        lambda f: _cons_rc_fifo.get(f, 0) or df_rc.loc[df_rc["fase"] == f, "custo_mercadoria"].iloc[0]
     )
     df_rc = (df_rc[df_rc["fase"].isin(FASE_ORDER)]
              .sort_values("fase", key=lambda s: s.map(_FASE_IDX))
