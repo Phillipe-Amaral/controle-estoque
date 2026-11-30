@@ -474,8 +474,44 @@ if not df_visao.empty:
     if sel_uf_v:   dv = dv[dv['uf'].isin(sel_uf_v)]
     if sel_func_v: dv = dv[dv['funcao'].isin(sel_func_v)]
 
+    # ── Saldo por Fase × Tipo de Item (Pedido 2) ─────────────────────────────
+    with st.expander("📦 Saldo por Fase e Tipo de Item", expanded=True):
+        num_cols_item = ['qtd_adquirida','valor_adquirido','qtd_baixada','valor_baixado',
+                         'qtd_a_executar','valor_a_executar']
+        agg_item = dv.groupby(['fase','funcao'])[num_cols_item].sum().reset_index()
+        agg_item['farol'] = agg_item.apply(
+            lambda r: '🔴 Falta' if r['qtd_adquirida'] - r['qtd_baixada'] < 0
+            else ('🔴 Falta' if (r['qtd_adquirida'] - r['qtd_baixada']) < r['qtd_a_executar']
+                  else ('🟡 Risco' if (r['qtd_adquirida'] - r['qtd_baixada']) < r['qtd_a_executar'] * 1.1
+                        else '🟢 OK')), axis=1)
+        agg_item['saldo_qtd'] = agg_item['qtd_adquirida'] - agg_item['qtd_baixada']
+        agg_item['saldo_valor'] = agg_item['valor_adquirido'] - agg_item['valor_baixado']
+        fmt_item = {
+            'qtd_adquirida':'{:,.0f}','qtd_baixada':'{:,.0f}','qtd_a_executar':'{:,.0f}','saldo_qtd':'{:,.0f}',
+            'valor_adquirido':'R$ {:,.0f}','valor_baixado':'R$ {:,.0f}',
+            'valor_a_executar':'R$ {:,.0f}','saldo_valor':'R$ {:,.0f}',
+        }
+        def _fs(val):
+            if val == '🔴 Falta': return 'background-color:#ffe0e0'
+            if val == '🟡 Risco': return 'background-color:#fff8cc'
+            return 'background-color:#e0ffe0'
+        st.dataframe(
+            agg_item[['fase','funcao','qtd_adquirida','qtd_baixada','saldo_qtd','qtd_a_executar',
+                       'valor_adquirido','valor_baixado','saldo_valor','valor_a_executar','farol']]
+            .rename(columns={
+                'fase':'Fase','funcao':'Item','qtd_adquirida':'Qtd Adquirida',
+                'qtd_baixada':'Qtd Consumida','saldo_qtd':'Saldo Qtd','qtd_a_executar':'A Consumir Qtd',
+                'valor_adquirido':'Valor Adquirido','valor_baixado':'Valor Consumido',
+                'saldo_valor':'Saldo Valor','valor_a_executar':'A Consumir Valor','farol':'Farol'
+            }).style.format(fmt_item).map(_fs, subset=['Farol']),
+            use_container_width=True, hide_index=True, height=500
+        )
+        st.download_button("⬇️ Exportar saldo por item (.csv)",
+            data=agg_item.to_csv(index=False).encode('utf-8'),
+            file_name="saldo_fase_item.csv", mime='text/csv', key='dl_item')
+
     # Visão resumida por Fase (soma)
-    with st.expander("🔎 Resumo por Fase (consolidado)", expanded=True):
+    with st.expander("🔎 Resumo por Fase (consolidado)", expanded=False):
         num_cols = ['qtd_prevista','qtd_adquirida','valor_adquirido','qtd_baixada','valor_baixado',
                     'saldo_qtd','saldo_valor','qtd_a_executar','valor_a_executar','qtd_final','valor_final']
         agg_fase = dv.groupby('fase')[num_cols].sum().reset_index()

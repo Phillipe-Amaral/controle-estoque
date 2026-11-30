@@ -200,6 +200,98 @@ def carregar_financeiro():
             df[col] = pd.to_datetime(df[col], errors="coerce")
     return df
 
+_STATUS_INST_RI  = {'Ativo', 'Instalado com Pend.', 'Instalado com Pendência'}
+_STATUS_EXEC_RI  = {'Atribuído', 'Implantação em andamento', 'Agendado'}
+_STATUS_SUSP_RI  = {'Impedido', 'Cancelado', 'Suspenso', 'Em Reforma'}
+
+def _norm_fase_ri(f):
+    f = str(f).strip().upper()
+    if 'ADIC' in f: return '4.2 ADICIONAL'
+    if '5.0' in f or 'FASE 2' in f or 'FASE 3' in f or 'FASE 4' in f or 'FASE 5' in f: return '5.0'
+    if '4.2' in f: return '4.2'
+    if '4.1' in f or 'FASE 1' in f: return '4.1'
+    return f
+
+@st.cache_data(ttl=600)
+def carregar_aps_ri():
+    """AP previsto × instalado × a instalar por escola (circuitos_ri + topologia_kit)."""
+    _sb = get_client()
+    _FAB_EXC = {'BITNET'}
+    _FASE_EXC = {'PROJETO KONEKTA - ESCOLAS MA'}
+
+    rows, page = [], 0
+    while True:
+        r = _sb.table('circuitos_ri').select(
+            'fase_raw,uf,fabricante,status,kit_plan,aps_plan,kit_impl,aps_impl'
+        ).range(page * 1000, (page + 1) * 1000 - 1).execute()
+        if not r.data: break
+        rows.extend(r.data); page += 1
+
+    df_c = pd.DataFrame(rows)
+    if df_c.empty: return pd.DataFrame()
+    df_c = df_c[~df_c['fase_raw'].str.upper().str.strip().isin(_FASE_EXC)]
+    df_c = df_c[~df_c['fabricante'].fillna('').str.upper().str.strip().isin(_FAB_EXC)]
+    df_c['fase'] = df_c['fase_raw'].apply(_norm_fase_ri)
+    for c in ['kit_plan', 'aps_plan', 'kit_impl', 'aps_impl']:
+        df_c[c] = pd.to_numeric(df_c[c], errors='coerce').fillna(0)
+
+    # Topologia: contagem de APs por (fase_norm, uf, kit_num)
+    topo_rows, page = [], 0
+    while True:
+        r = _sb.table('topologia_kit').select('fase,uf,kit_num,funcao,qtd').range(page * 1000, (page + 1) * 1000 - 1).execute()
+        if not r.data: break
+        topo_rows.extend(r.data); page += 1
+
+    topo_map: dict = {}
+    for tr in topo_rows:
+        fc = str(tr.get('funcao') or '').strip().upper()
+        if fc != 'AP': continue
+        fn = _norm_fase_ri(tr['fase'])
+        uf_t = str(tr.get('uf') or '').strip().upper()
+        kn = int(float(tr['kit_num'])) if tr.get('kit_num') is not None else 0
+        topo_map.setdefault((fn, uf_t, kn), 0)
+        topo_map[(fn, uf_t, kn)] += float(tr.get('qtd') or 0)
+
+    def _ap_kit(fase, uf, kit):
+        if kit <= 0: return 0
+        kit = int(kit)
+        if (fase, uf, kit) in topo_map: return topo_map[(fase, uf, kit)]
+        # fallback: qualquer UF para o mesmo kit/fase
+        for (fn, _, kn), v in topo_map.items():
+            if fn == fase and kn == kit: return v
+        return 0
+
+    records = []
+    for _, row in df_c.iterrows():
+        st_val = str(row.get('status') or '')
+        if st_val in _STATUS_SUSP_RI: continue
+        fase = row['fase']
+        uf   = str(row.get('uf') or '').strip().upper()
+        inst = st_val in _STATUS_INST_RI
+        exec_ = st_val in _STATUS_EXEC_RI
+
+        # Previsto: kit impl se instalado, kit plan caso contrário
+        kit_p = int(row['kit_impl']) if inst and row['kit_impl'] > 0 else int(row['kit_plan'])
+        aps_p = int(row['aps_impl']) if inst and row['aps_impl'] > 0 else int(row['aps_plan'])
+        ap_prev = _ap_kit(fase, uf, kit_p) + aps_p
+
+        # Instalado
+        ap_inst = (_ap_kit(fase, uf, int(row['kit_impl'])) + int(row['aps_impl'])) if inst else 0
+
+        # A instalar (a executar)
+        ap_exec = (_ap_kit(fase, uf, int(row['kit_plan'])) + int(row['aps_plan'])) if exec_ else 0
+
+        records.append({
+            'fase': fase, 'uf': uf,
+            'n_inst': 1 if inst else 0,
+            'n_exec': 1 if exec_ else 0,
+            'ap_previsto': ap_prev,
+            'ap_instalado': ap_inst,
+            'ap_a_instalar': ap_exec,
+        })
+
+    return pd.DataFrame(records)
+
 # ── Header ────────────────────────────────────────────────────────────────────
 page_header(
     "Dashboards Board — EACE",
@@ -771,6 +863,93 @@ with tab_ri:
     fig_rc.update_layout(uniformtext_minsize=9, uniformtext_mode="hide",
                           xaxis_type="category")
     st.plotly_chart(fig_rc, use_container_width=True)
+
+    # ── AP Previsto × Instalado × A Instalar ─────────────────────────────────
+    st.markdown("---")
+    st.markdown("#### 📶 APs: Previsto × Instalado × A Instalar")
+    st.caption("Topologia × escolas ativas por circuito RI. Exclui suspensas, impedidas e canceladas.")
+
+    df_aps_raw = carregar_aps_ri()
+
+    if not df_aps_raw.empty:
+        df_aps = df_aps_raw.copy()
+        if fases_sel: df_aps = df_aps[df_aps['fase'].isin(fases_sel)]
+        if ufs_sel:   df_aps = df_aps[df_aps['uf'].isin(ufs_sel)]
+
+        agg_ap = df_aps.groupby('fase').agg(
+            n_escolas=('ap_previsto', 'count'),
+            n_inst=('n_inst', 'sum'),
+            n_exec=('n_exec', 'sum'),
+            ap_previsto=('ap_previsto', 'sum'),
+            ap_instalado=('ap_instalado', 'sum'),
+            ap_a_instalar=('ap_a_instalar', 'sum'),
+        ).reset_index()
+        agg_ap['media_prev'] = (agg_ap['ap_previsto'] / agg_ap['n_escolas'].clip(lower=1)).round(2)
+        agg_ap['media_inst'] = (agg_ap['ap_instalado'] / agg_ap['n_inst'].clip(lower=1)).round(2)
+        agg_ap = agg_ap[agg_ap['fase'].isin(FASE_ORDER)].sort_values(
+            'fase', key=lambda s: s.map({f: i for i, f in enumerate(FASE_ORDER)}))
+
+        ka1, ka2, ka3, ka4 = st.columns(4)
+        ka1.metric("AP's Previstos",    f"{int(agg_ap['ap_previsto'].sum()):,}".replace(',','.'))
+        ka2.metric("AP's Instalados",   f"{int(agg_ap['ap_instalado'].sum()):,}".replace(',','.'))
+        ka3.metric("A Instalar",        f"{int(agg_ap['ap_a_instalar'].sum()):,}".replace(',','.'))
+        total_inst = int(agg_ap['n_inst'].sum())
+        ka4.metric("Média AP/escola (inst.)",
+                   f"{agg_ap['ap_instalado'].sum() / max(total_inst, 1):.2f}")
+
+        labels_ap = agg_ap['fase'].map(lambda f: FASE_LABELS.get(f, f))
+        fig_aps = go.Figure()
+        fig_aps.add_bar(name="AP Previsto", x=labels_ap, y=agg_ap['ap_previsto'],
+                        marker_color=SLATE,
+                        text=agg_ap['ap_previsto'].astype(int), textposition='outside',
+                        textfont=dict(size=10))
+        fig_aps.add_bar(name="AP Instalado", x=labels_ap, y=agg_ap['ap_instalado'],
+                        marker_color=ACCENT,
+                        text=agg_ap['ap_instalado'].astype(int), textposition='outside',
+                        textfont=dict(size=10))
+        fig_aps.add_bar(name="A Instalar", x=labels_ap, y=agg_ap['ap_a_instalar'],
+                        marker_color=AZUL,
+                        text=agg_ap['ap_a_instalar'].astype(int), textposition='outside',
+                        textfont=dict(size=10))
+        fig_aps.update_layout(barmode='group', xaxis_type='category')
+        base_layout(fig_aps, "APs por Fase: Previsto × Instalado × A Instalar", height=360)
+        st.plotly_chart(fig_aps, use_container_width=True)
+
+        col_ap1, col_ap2 = st.columns(2)
+        with col_ap1:
+            fig_med = go.Figure()
+            fig_med.add_bar(name="Média Previsto", x=labels_ap, y=agg_ap['media_prev'],
+                            marker_color=SLATE,
+                            text=agg_ap['media_prev'].round(1), textposition='outside',
+                            textfont=dict(size=10))
+            fig_med.add_bar(name="Média Instalado", x=labels_ap, y=agg_ap['media_inst'],
+                            marker_color=TEAL,
+                            text=agg_ap['media_inst'].round(1), textposition='outside',
+                            textfont=dict(size=10))
+            fig_med.update_layout(barmode='group', xaxis_type='category')
+            base_layout(fig_med, "Média de APs/Escola: Previsto × Instalado", height=320)
+            st.plotly_chart(fig_med, use_container_width=True)
+
+        with col_ap2:
+            agg_uf = df_aps.groupby(['fase', 'uf']).agg(
+                ap_previsto=('ap_previsto', 'sum'),
+                ap_instalado=('ap_instalado', 'sum'),
+                ap_a_instalar=('ap_a_instalar', 'sum'),
+                n_inst=('n_inst', 'sum'),
+            ).reset_index()
+            agg_uf['media_ap_inst'] = (agg_uf['ap_instalado'] / agg_uf['n_inst'].clip(lower=1)).round(1)
+            st.dataframe(
+                agg_uf.rename(columns={
+                    'fase': 'Fase', 'uf': 'UF',
+                    'ap_previsto': 'AP Previsto', 'ap_instalado': 'AP Instalado',
+                    'ap_a_instalar': 'A Instalar', 'n_inst': 'Escolas Inst.',
+                    'media_ap_inst': 'Média AP Inst.'
+                }).style.format({'AP Previsto': '{:,.0f}', 'AP Instalado': '{:,.0f}',
+                                 'A Instalar': '{:,.0f}', 'Média AP Inst.': '{:.1f}'}),
+                use_container_width=True, hide_index=True, height=320
+            )
+    else:
+        st.info("Dados de APs RI não disponíveis.")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # TAB 4 — LOGÍSTICA
