@@ -643,16 +643,23 @@ with tab_geral:
 
     _FASE_IDX = {f: i for i, f in enumerate(FASE_ORDER)}
 
+    # Custo de equipamento via FIFO (compras reais) — mais preciso que custo_equip_cmv
+    _adq_rc_fifo, _cons_rc_fifo = carregar_equipamentos_fifo()
+
     df_rc = (
         df[(df["rec_serv_ri_real"] > 0) | (df["rec_equip_ri_real"] > 0)]
         .groupby("fase")
         .agg(
-            rec_servico    = ("rec_serv_ri_real",  "sum"),
-            rec_mercadoria = ("rec_equip_ri_real", "sum"),
-            custo_servico  = ("custo_serv_ri",     "sum"),
-            custo_mercadoria = ("custo_equip_cmv", "sum"),
+            rec_servico      = ("rec_serv_ri_real", "sum"),
+            rec_mercadoria   = ("rec_equip_ri_real", "sum"),
+            custo_servico    = ("custo_serv_ri",     "sum"),
+            custo_mercadoria = ("custo_equip_cmv",   "sum"),  # substituído abaixo pelo FIFO
         )
         .reset_index()
+    )
+    # Substitui custo_equip_cmv pelo custo FIFO calculado a partir de compras reais
+    df_rc["custo_mercadoria"] = df_rc["fase"].map(
+        lambda f: _cons_rc_fifo.get(f, 0) or df_rc.loc[df_rc["fase"] == f, "custo_mercadoria"].iloc[0]
     )
     df_rc = (df_rc[df_rc["fase"].isin(FASE_ORDER)]
              .sort_values("fase", key=lambda s: s.map(_FASE_IDX))
@@ -704,7 +711,8 @@ with tab_geral:
     st.markdown("---")
     st.markdown("#### Equipamentos RI — Adquirido × Consumido × A instalar")
 
-    _adq_fase_fifo, _cons_fase_fifo = carregar_equipamentos_fifo()
+    # Reutiliza valores já carregados no gráfico de Receita × Custo acima
+    _adq_fase_fifo, _cons_fase_fifo = _adq_rc_fifo, _cons_rc_fifo
 
     fases_eq = [f for f in FASE_ORDER if f in fases_sel]
     _rows_eq = []
