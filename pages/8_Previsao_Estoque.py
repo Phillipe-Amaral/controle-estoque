@@ -62,6 +62,9 @@ def load_circuitos():
     df['fase'] = df['fase_raw'].apply(_norm_fase)
     for c in ['kit_plan','aps_plan','kit_impl','aps_impl']:
         df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0)
+    if 'cabo_metros' not in df.columns:
+        df['cabo_metros'] = 0
+    df['cabo_metros'] = pd.to_numeric(df['cabo_metros'], errors='coerce').fillna(0)
     return df
 
 @st.cache_data(ttl=3600)
@@ -180,9 +183,16 @@ def load_compras_ri():
     return agg
 
 def _topo_escola(row, df_topo, fase_norm):
-    """Retorna {funcao: qtd} para uma escola, usando kit e APs adicionais."""
-    kit_n = int(float(row.get('kit_impl') or row.get('kit_plan') or 0))
-    aps   = int(float(row.get('aps_impl') or row.get('aps_plan') or 0))
+    """Retorna {funcao: qtd} para uma escola, usando kit e APs adicionais.
+    Usa kit_impl se preenchido, caso contrário kit_plan como fallback."""
+    # Prioriza kit real instalado; fallback para planejado
+    kit_impl = int(float(row.get('kit_impl') or 0))
+    kit_plan = int(float(row.get('kit_plan') or 0))
+    kit_n    = kit_impl if kit_impl > 0 else kit_plan
+    aps_impl = int(float(row.get('aps_impl') or 0))
+    aps_plan = int(float(row.get('aps_plan') or 0))
+    aps      = aps_impl if kit_impl > 0 else aps_plan  # usa impl se kit real
+    cabo_real = float(row.get('_cabo_real') or 0)       # metros reais da planilha
     uf    = str(row.get('uf') or '').strip().upper()
     fab   = str(row.get('fabricante') or '').strip().upper()
     if kit_n == 0: return {}
@@ -202,7 +212,12 @@ def _topo_escola(row, df_topo, fase_norm):
         qtd = float(tr['qtd'])
         if fc == 'AP'       and aps > 0: qtd += aps
         elif fc == 'INJETOR' and aps > 0: qtd += aps
-        elif fc == 'CABO'    and aps > 0: qtd += aps * 30
+        elif fc == 'CABO':
+            # Cabo: usa metros reais da planilha se disponível, senão estimativa
+            if cabo_real > 0:
+                qtd = cabo_real
+            elif aps > 0:
+                qtd += aps * 30
         result[fc] = result.get(fc, 0.0) + qtd
     return result
 
@@ -224,22 +239,23 @@ def calc_visao_fase_uf(df_circ, df_topo, compras_ri):
         a_exec    = st in STATUS_A_EXECUTAR
 
         # Para previsto total: usa kit impl se instalado, plan se a executar
-        topo_kit = row.copy()
         if instalado:
-            # usa kit real para previsto
-            pass  # row já tem kit_impl
+            topo_kit = dict(row)  # tem kit_impl preenchido
         else:
-            # usa kit plan
-            topo_kit = {**dict(row), 'kit_impl': None, 'aps_impl': 0,
-                        'kit_plan': row.get('kit_plan'), 'aps_plan': row.get('aps_plan')}
-        topo = _topo_escola(topo_kit if instalado else topo_kit, df_topo, fase)
+            topo_kit = {**dict(row), 'kit_impl': None, 'aps_impl': 0}
+        topo = _topo_escola(topo_kit, df_topo, fase)
         for fc, qtd in topo.items():
             rows_prev[(fase, uf, fc)] = rows_prev.get((fase, uf, fc), 0.0) + qtd
 
-        # Baixado: apenas instalados, kit real
+        # Baixado: apenas instalados, kit real (com fallback kit_plan se kit_impl=0)
         if instalado:
-            topo_b = _topo_escola({'kit_impl': row.get('kit_impl'), 'aps_impl': row.get('aps_impl'),
-                                   'uf': uf, 'fabricante': row.get('fabricante')}, df_topo, fase)
+            cabo_real = float(row.get('cabo_metros') or 0)
+            topo_b = _topo_escola({
+                'kit_impl': row.get('kit_impl'), 'aps_impl': row.get('aps_impl'),
+                'kit_plan': row.get('kit_plan'), 'aps_plan': row.get('aps_plan'),
+                'uf': uf, 'fabricante': row.get('fabricante'),
+                '_cabo_real': cabo_real,
+            }, df_topo, fase)
             for fc, qtd in topo_b.items():
                 rows_baixa[(fase, uf, fc)] = rows_baixa.get((fase, uf, fc), 0.0) + qtd
 

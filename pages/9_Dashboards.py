@@ -275,8 +275,12 @@ def carregar_aps_ri():
         aps_p = int(row['aps_impl']) if inst and row['aps_impl'] > 0 else int(row['aps_plan'])
         ap_prev = _ap_kit(fase, uf, kit_p) + aps_p
 
-        # Instalado
-        ap_inst = (_ap_kit(fase, uf, int(row['kit_impl'])) + int(row['aps_impl'])) if inst else 0
+        # Instalado: quando kit_impl=0/None, usa kit_plan como fallback
+        if inst:
+            kit_i = int(row['kit_impl']) if row['kit_impl'] > 0 else int(row['kit_plan'])
+            ap_inst = _ap_kit(fase, uf, kit_i) + int(row['aps_impl'])
+        else:
+            ap_inst = 0
 
         # A instalar (a executar)
         ap_exec = (_ap_kit(fase, uf, int(row['kit_plan'])) + int(row['aps_plan'])) if exec_ else 0
