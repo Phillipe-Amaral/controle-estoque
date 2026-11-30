@@ -26,6 +26,12 @@ def _brl(v):
     except Exception:
         return str(v)
 
+def _norm_item_nome(nome):
+    """Normaliza nome de item: agrupa todas as variantes de RACK em 'RACK'."""
+    n = str(nome).upper().strip()
+    if 'RACK' in n: return 'RACK'
+    return str(nome).strip()
+
 def _to_xlsx(df: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine='openpyxl') as writer:
@@ -171,12 +177,13 @@ FUNCOES_VARIAVEIS = {'AP', 'AP OUTDOOR', 'INJETOR', 'CABO'}
 
 @st.cache_data(ttl=600)
 def load_compras_ri():
-    """Compras recebidas por (fase, uf, funcao): {qtd, valor, vu_medio}."""
+    """Compras recebidas por (fase, uf, item_nome): {qtd, valor, vu_medio}.
+    Também retorna fc_mix: {(fase, uf, funcao): {item_nome: qtd}} para distribuição."""
     sb = get_sb()
-    # Busca itens para mapear id → funcao
     itens_r = sb.table('itens').select('id,nome').execute()
-    id_to_funcao = {i['id']: _item_to_funcao(i['nome']) for i in (itens_r.data or [])}
-    id_to_nome   = {i['id']: i['nome'] for i in (itens_r.data or [])}
+    id_to_nome   = {i['id']: _norm_item_nome(i['nome']) for i in (itens_r.data or [])}
+    id_to_funcao = {i['id']: FUNCAO_CANONICAL.get(_item_to_funcao(i['nome']), _item_to_funcao(i['nome']))
+                    for i in (itens_r.data or [])}
 
     rows, offset = [], 0
     while True:
@@ -186,25 +193,59 @@ def load_compras_ri():
 
     FASE_ALIAS_C = {'4.2 Adicional': '4.2 ADICIONAL', '4.2 adicional': '4.2 ADICIONAL'}
     agg: dict = {}
+    fc_mix: dict = {}  # (fase, uf, funcao) → {item_nome: qtd}
+
     for rec in rows:
         fase = FASE_ALIAS_C.get(str(rec.get('fase') or '').strip(), str(rec.get('fase') or '').strip())
         uf   = str(rec.get('uf') or '').strip().upper()
         iid  = rec.get('item_id')
+        nome = id_to_nome.get(iid, 'OUTRO')
         fc   = id_to_funcao.get(iid, 'OUTRO')
         qtd  = float(rec.get('qtd_recebida') or 0)
         vu   = float(rec.get('valor_unitario') or 0)
         if qtd <= 0: continue
-        key = (fase, uf, fc)
+
+        key = (fase, uf, nome)
         if key not in agg:
             agg[key] = {'qtd': 0.0, 'valor': 0.0, '_vu_sum': 0.0, '_vu_n': 0}
-        agg[key]['qtd']    += qtd
-        agg[key]['valor']  += qtd * vu
+        agg[key]['qtd']   += qtd
+        agg[key]['valor'] += qtd * vu
         if vu > 0:
             agg[key]['_vu_sum'] += vu
             agg[key]['_vu_n']   += 1
+
+        fc_key = (fase, uf, fc)
+        if fc_key not in fc_mix:
+            fc_mix[fc_key] = {}
+        fc_mix[fc_key][nome] = fc_mix[fc_key].get(nome, 0.0) + qtd
+
     for key, d in agg.items():
         d['vu_medio'] = d['_vu_sum'] / d['_vu_n'] if d['_vu_n'] > 0 else 0.0
-    return agg
+    return agg, fc_mix
+
+
+def _topo_to_items(funcao_dict, fase, uf, fc_mix):
+    """Distribui quantidades de {funcao: qty} → {item_nome: qty} usando proporções de compras."""
+    result = {}
+    for fc, qtd in funcao_dict.items():
+        fc_canon = FUNCAO_CANONICAL.get(fc, fc)
+        proportions = fc_mix.get((fase, uf, fc_canon), {})
+        if not proportions:
+            # Fallback: qualquer UF para o mesmo fase+funcao
+            for (fn, _, fcc), props in fc_mix.items():
+                if fn == fase and fcc == fc_canon:
+                    proportions = props
+                    break
+        if not proportions:
+            result[fc_canon] = result.get(fc_canon, 0.0) + qtd
+            continue
+        total = sum(proportions.values())
+        if total <= 0:
+            result[fc_canon] = result.get(fc_canon, 0.0) + qtd
+            continue
+        for item_nome, item_qtd in proportions.items():
+            result[item_nome] = result.get(item_nome, 0.0) + qtd * (item_qtd / total)
+    return result
 
 def _topo_escola(row, df_topo, fase_norm):
     """Retorna {funcao: qtd} para uma escola, usando kit e APs adicionais.
@@ -245,64 +286,58 @@ def _topo_escola(row, df_topo, fase_norm):
         result[fc] = result.get(fc, 0.0) + qtd
     return result
 
-def calc_visao_fase_uf(df_circ, df_topo, compras_ri):
-    """Visão consolidada fase×uf×funcao com qtd e valor."""
-    rows_prev  = {}   # (fase, uf, fc) → qtd prevista total
-    rows_baixa = {}   # (fase, uf, fc) → qtd baixada (instalados)
-    rows_exec  = {}   # (fase, uf, fc) → qtd a executar
+def calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix):
+    """Visão consolidada fase×uf×item_nome com qtd e valor."""
+    rows_prev  = {}   # (fase, uf, item_nome) → qtd prevista total
+    rows_baixa = {}   # (fase, uf, item_nome) → qtd baixada (instalados)
+    rows_exec  = {}   # (fase, uf, item_nome) → qtd a executar
 
     for _, row in df_circ.iterrows():
         fase = str(row.get('fase') or '')
         uf   = str(row.get('uf') or '').strip().upper()
         st   = str(row.get('status') or '')
-
         if st in STATUS_SUSPENSO: continue
 
-        # Kit para previsão total: prefere impl se instalado, plan se a executar
         instalado = st in STATUS_INSTALADO
         a_exec    = st in STATUS_A_EXECUTAR
 
-        # Para previsto total: usa kit impl se instalado, plan se a executar
-        if instalado:
-            topo_kit = dict(row)  # tem kit_impl preenchido
-        else:
-            topo_kit = {**dict(row), 'kit_impl': None, 'aps_impl': 0}
-        topo = _topo_escola(topo_kit, df_topo, fase)
-        for fc, qtd in topo.items():
-            rows_prev[(fase, uf, fc)] = rows_prev.get((fase, uf, fc), 0.0) + qtd
+        topo_kit = dict(row) if instalado else {**dict(row), 'kit_impl': None, 'aps_impl': 0}
+        topo_fc  = _topo_escola(topo_kit, df_topo, fase)
+        topo     = _topo_to_items(topo_fc, fase, uf, fc_mix)
+        for item_nome, qtd in topo.items():
+            rows_prev[(fase, uf, item_nome)] = rows_prev.get((fase, uf, item_nome), 0.0) + qtd
 
-        # Baixado: apenas instalados, kit real (com fallback kit_plan se kit_impl=0)
         if instalado:
             cabo_real = float(row.get('cabo_metros') or 0)
-            topo_b = _topo_escola({
+            topo_b_fc = _topo_escola({
                 'kit_impl': row.get('kit_impl'), 'aps_impl': row.get('aps_impl'),
                 'kit_plan': row.get('kit_plan'), 'aps_plan': row.get('aps_plan'),
                 'uf': uf, 'fabricante': row.get('fabricante'),
                 '_cabo_real': cabo_real,
             }, df_topo, fase)
-            for fc, qtd in topo_b.items():
-                rows_baixa[(fase, uf, fc)] = rows_baixa.get((fase, uf, fc), 0.0) + qtd
+            topo_b = _topo_to_items(topo_b_fc, fase, uf, fc_mix)
+            for item_nome, qtd in topo_b.items():
+                rows_baixa[(fase, uf, item_nome)] = rows_baixa.get((fase, uf, item_nome), 0.0) + qtd
 
-        # A executar: apenas a executar, kit plan
         if a_exec:
-            topo_e = _topo_escola({'kit_impl': None, 'aps_impl': 0,
-                                   'kit_plan': row.get('kit_plan'), 'aps_plan': row.get('aps_plan'),
-                                   'uf': uf, 'fabricante': row.get('fabricante')}, df_topo, fase)
-            for fc, qtd in topo_e.items():
-                rows_exec[(fase, uf, fc)] = rows_exec.get((fase, uf, fc), 0.0) + qtd
+            topo_e_fc = _topo_escola({'kit_impl': None, 'aps_impl': 0,
+                                      'kit_plan': row.get('kit_plan'), 'aps_plan': row.get('aps_plan'),
+                                      'uf': uf, 'fabricante': row.get('fabricante')}, df_topo, fase)
+            topo_e = _topo_to_items(topo_e_fc, fase, uf, fc_mix)
+            for item_nome, qtd in topo_e.items():
+                rows_exec[(fase, uf, item_nome)] = rows_exec.get((fase, uf, item_nome), 0.0) + qtd
 
-    # Consolidar todas as chaves (fase, uf, fc)
     all_keys = set(rows_prev) | set(rows_baixa) | set(rows_exec) | set(compras_ri)
     records  = []
-    for (fase, uf, fc) in sorted(all_keys):
-        c   = compras_ri.get((fase, uf, fc), {})
+    for (fase, uf, item_nome) in sorted(all_keys):
+        c   = compras_ri.get((fase, uf, item_nome), {})
         adq = c.get('qtd', 0.0)
         val_adq = c.get('valor', 0.0)
         vu  = c.get('vu_medio', 0.0)
 
-        baixa   = rows_baixa.get((fase, uf, fc), 0.0)
-        a_exec  = rows_exec.get((fase, uf, fc), 0.0)
-        prevista = rows_prev.get((fase, uf, fc), 0.0)
+        baixa    = rows_baixa.get((fase, uf, item_nome), 0.0)
+        a_exec   = rows_exec.get((fase, uf, item_nome), 0.0)
+        prevista = rows_prev.get((fase, uf, item_nome), 0.0)
 
         saldo_qtd = adq - baixa
         saldo_val = saldo_qtd * vu if vu > 0 else 0.0
@@ -313,12 +348,12 @@ def calc_visao_fase_uf(df_circ, df_topo, compras_ri):
 
         if adq == 0 and prevista == 0: continue
 
-        if final_qtd < 0:                        farol = '🔴 Falta'
+        if final_qtd < 0:                             farol = '🔴 Falta'
         elif a_exec > 0 and final_qtd > a_exec * 0.30: farol = '🟡 Sobra'
-        else:                                    farol = '🟢 Adequado'
+        else:                                         farol = '🟢 Adequado'
 
         records.append({
-            'fase': fase, 'uf': uf, 'funcao': fc,
+            'fase': fase, 'uf': uf, 'item_nome': item_nome,
             'qtd_prevista': round(prevista, 0),
             'qtd_adquirida': round(adq, 0),
             'valor_adquirido': round(val_adq, 2),
@@ -333,7 +368,23 @@ def calc_visao_fase_uf(df_circ, df_topo, compras_ri):
             'vu_medio': round(vu, 4),
             'farol': farol,
         })
-    return pd.DataFrame(records)
+
+    df_result = pd.DataFrame(records)
+
+    # Transferir déficit de 4.2 ADICIONAL para 5.0 (quando saldo negativo)
+    if not df_result.empty and '4.2 ADICIONAL' in df_result['fase'].values:
+        negativos = df_result[(df_result['fase'] == '4.2 ADICIONAL') & (df_result['saldo_qtd'] < 0)].copy()
+        for _, nr in negativos.iterrows():
+            deficit = abs(nr['saldo_qtd'])
+            m50 = (df_result['fase'] == '5.0') & (df_result['uf'] == nr['uf']) & (df_result['item_nome'] == nr['item_nome'])
+            m_ad = (df_result['fase'] == '4.2 ADICIONAL') & (df_result['uf'] == nr['uf']) & (df_result['item_nome'] == nr['item_nome'])
+            if m50.any():
+                df_result.loc[m50, 'qtd_baixada'] = df_result.loc[m50, 'qtd_baixada'] + deficit
+                df_result.loc[m50, 'saldo_qtd']   = df_result.loc[m50, 'saldo_qtd']   - deficit
+            df_result.loc[m_ad, 'qtd_baixada'] = df_result.loc[m_ad, 'qtd_baixada'] - deficit
+            df_result.loc[m_ad, 'saldo_qtd']   = 0.0
+
+    return df_result
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CÁLCULOS
@@ -469,8 +520,8 @@ df_prev = calc_previsao(df_circ, df_exec, df_topo, desvio)
 # ── Carrega compras e calcula visão fase×uf ───────────────────────────────────
 with st.spinner("Calculando visão por fase e estado..."):
     try:
-        compras_ri = load_compras_ri()
-        df_visao = calc_visao_fase_uf(df_circ, df_topo, compras_ri)
+        compras_ri, fc_mix = load_compras_ri()
+        df_visao = calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix)
     except Exception as e:
         df_visao = pd.DataFrame()
         st.warning(f"Visão fase×UF não disponível: {e}")
@@ -499,7 +550,7 @@ st.caption("Quantidade e valor previsto × adquirido × baixado × saldo × a ex
 if not df_visao.empty:
     fases_v  = sorted(df_visao['fase'].dropna().unique())
     ufs_v    = sorted(df_visao['uf'].dropna().unique())
-    funcs_v  = sorted(df_visao['funcao'].dropna().unique())
+    items_v  = sorted(df_visao['item_nome'].dropna().unique())
 
     cv1, cv2, cv3 = st.columns(3)
     with cv1:
@@ -507,25 +558,25 @@ if not df_visao.empty:
     with cv2:
         sel_uf_v   = st.multiselect("UF / Estado", ufs_v, default=[], key='v_uf')
     with cv3:
-        sel_func_v = st.multiselect("Função do item", funcs_v, default=[], key='v_func')
+        sel_item_v = st.multiselect("Part Number / Item", items_v, default=[], key='v_item')
 
     dv = df_visao.copy()
-    if sel_fase_v: dv = dv[dv['fase'].isin(sel_fase_v)]
-    if sel_uf_v:   dv = dv[dv['uf'].isin(sel_uf_v)]
-    if sel_func_v: dv = dv[dv['funcao'].isin(sel_func_v)]
+    if sel_fase_v:  dv = dv[dv['fase'].isin(sel_fase_v)]
+    if sel_uf_v:    dv = dv[dv['uf'].isin(sel_uf_v)]
+    if sel_item_v:  dv = dv[dv['item_nome'].isin(sel_item_v)]
 
-    # ── Saldo por Fase × Tipo de Item (Pedido 2) ─────────────────────────────
-    with st.expander("📦 Saldo por Fase e Tipo de Item", expanded=True):
+    # ── Saldo por Fase × Part Number (Pedido 2) ──────────────────────────────
+    with st.expander("📦 Saldo por Fase e Part Number", expanded=True):
         num_cols_item = ['qtd_adquirida','valor_adquirido','qtd_baixada','valor_baixado',
                          'qtd_a_executar','valor_a_executar']
-        agg_item = dv.groupby(['fase','funcao'])[num_cols_item].sum().reset_index()
-        agg_item['farol'] = agg_item.apply(
-            lambda r: '🔴 Falta' if r['qtd_adquirida'] - r['qtd_baixada'] < 0
-            else ('🔴 Falta' if (r['qtd_adquirida'] - r['qtd_baixada']) < r['qtd_a_executar']
-                  else ('🟡 Risco' if (r['qtd_adquirida'] - r['qtd_baixada']) < r['qtd_a_executar'] * 1.1
-                        else '🟢 OK')), axis=1)
-        agg_item['saldo_qtd'] = agg_item['qtd_adquirida'] - agg_item['qtd_baixada']
+        agg_item = dv.groupby(['fase','item_nome'])[num_cols_item].sum().reset_index()
+        agg_item['saldo_qtd']   = agg_item['qtd_adquirida'] - agg_item['qtd_baixada']
         agg_item['saldo_valor'] = agg_item['valor_adquirido'] - agg_item['valor_baixado']
+        agg_item['farol'] = agg_item.apply(
+            lambda r: '🔴 Falta' if r['saldo_qtd'] < 0
+            else ('🔴 Falta' if r['saldo_qtd'] < r['qtd_a_executar']
+                  else ('🟡 Risco' if r['saldo_qtd'] < r['qtd_a_executar'] * 1.1
+                        else '🟢 OK')), axis=1)
         fmt_item = {
             'qtd_adquirida': _br, 'qtd_baixada': _br, 'qtd_a_executar': _br, 'saldo_qtd': _br,
             'valor_adquirido': _brl, 'valor_baixado': _brl,
@@ -535,9 +586,9 @@ if not df_visao.empty:
             if val == '🔴 Falta': return 'background-color:#ffe0e0'
             if val == '🟡 Risco': return 'background-color:#fff8cc'
             return 'background-color:#e0ffe0'
-        tbl_item = agg_item[['fase','funcao','qtd_adquirida','qtd_baixada','saldo_qtd','qtd_a_executar',
+        tbl_item = agg_item[['fase','item_nome','qtd_adquirida','qtd_baixada','saldo_qtd','qtd_a_executar',
                        'valor_adquirido','valor_baixado','saldo_valor','valor_a_executar','farol']].rename(columns={
-                'fase':'Fase','funcao':'Item','qtd_adquirida':'Qtd Adquirida',
+                'fase':'Fase','item_nome':'Part Number / Item','qtd_adquirida':'Qtd Adquirida',
                 'qtd_baixada':'Qtd Consumida','saldo_qtd':'Saldo Qtd','qtd_a_executar':'A Consumir Qtd',
                 'valor_adquirido':'Valor Adquirido','valor_baixado':'Valor Consumido',
                 'saldo_valor':'Saldo Valor','valor_a_executar':'A Consumir Valor','farol':'Farol'
@@ -574,10 +625,10 @@ if not df_visao.empty:
             use_container_width=True, hide_index=True
         )
 
-    # Tabela detalhada fase × UF × funcao
-    with st.expander("📋 Detalhe por Fase × UF × Função", expanded=False):
+    # Tabela detalhada fase × UF × item_nome
+    with st.expander("📋 Detalhe por Fase × UF × Part Number", expanded=False):
         show_dv = dv.rename(columns={
-            'fase':'Fase','uf':'UF','funcao':'Função',
+            'fase':'Fase','uf':'UF','item_nome':'Part Number / Item',
             'qtd_prevista':'Qtd Prevista','qtd_adquirida':'Qtd Adquirida',
             'valor_adquirido':'Valor Adquirido','qtd_baixada':'Qtd Baixada',
             'valor_baixado':'Valor Baixado','saldo_qtd':'Saldo Qtd','saldo_valor':'Saldo Valor',
