@@ -204,6 +204,147 @@ _STATUS_INST_RI  = {'Ativo', 'Instalado com Pend.', 'Instalado com Pendência'}
 _STATUS_EXEC_RI  = {'Atribuído', 'Implantação em andamento', 'Agendado'}
 _STATUS_SUSP_RI  = {'Impedido', 'Cancelado', 'Suspenso', 'Em Reforma'}
 
+_FUNCOES_REVENDA  = {'AP', 'ROTEADOR', 'SWITCH', 'NOBREAK', 'RACK', 'INJETOR'}
+_FUNCOES_CONSUMO  = {'CABO', 'ORGANIZADOR', 'BANDEJA'}
+_FUNCAO_CANON_RI  = {'RACK 5U': 'RACK', 'RACK 8U': 'RACK'}
+_FASE_EXC_RI      = {'PROJETO KONEKTA - ESCOLAS MA'}
+_FAB_EXC_RI       = {'BITNET'}
+_FASE_ALIAS_C     = {'4.2 Adicional': '4.2 ADICIONAL', '4.2 adicional': '4.2 ADICIONAL'}
+
+def _item_to_funcao_dash(nome):
+    n = str(nome).upper().strip()
+    if 'NOBREAK' in n:                            return 'NOBREAK'
+    if 'RACK 5U' in n or 'RACK 8U' in n:         return 'RACK'
+    if 'RACK OUT' in n:                           return 'RACK OUTDOOR'
+    if 'BANDEJA' in n:                            return 'BANDEJA'
+    if 'ORGANIZ' in n:                            return 'ORGANIZADOR'
+    if 'CABO' in n:                               return 'CABO'
+    if 'VENTIL' in n or 'PORCA' in n:             return 'VENTILADORES'
+    if 'CONTROLADORA' in n:                       return 'CONTROLADORA'
+    if 'SIMET' in n:                              return 'SIMET'
+    if 'SWITCH' in n or re.search(r'\bSG\d', n) or re.search(r'\bES\d{3}', n): return 'SWITCH'
+    if 'INJETOR' in n or re.search(r'POE\d', n): return 'INJETOR'
+    if 'ROUTER' in n or 'ROTEADOR' in n or re.search(r'\bER\d{4}', n) or re.search(r'\bR3\d{3}', n): return 'ROTEADOR'
+    if re.search(r'\bEAP\d', n) or 'DM-AP' in n or re.search(r'RW\d{4}', n) or 'AP' in n: return 'AP'
+    return n
+
+@st.cache_data(ttl=600)
+def carregar_equipamentos_fifo():
+    """FIFO para Equipamentos RI: adquirido e consumido por fase (apenas itens revenda)."""
+    _sb = get_client()
+
+    # 1. Itens id→funcao
+    itens_r = _sb.table('itens').select('id,nome').execute()
+    id_to_fc = {i['id']: _item_to_funcao_dash(i['nome']) for i in (itens_r.data or [])}
+
+    # 2. Compras: FIFO global por funcao (sorted by data_pedido, oldest first)
+    comp_rows = []
+    offset = 0
+    while True:
+        r = _sb.table('compras').select(
+            'fase,item_id,qtd_recebida,valor_unitario,data_pedido'
+        ).order('data_pedido').range(offset, offset + 999).execute()
+        comp_rows.extend(r.data)
+        if len(r.data) < 1000: break
+        offset += 1000
+
+    from collections import defaultdict
+    fifo_fc: dict[str, list] = defaultdict(list)
+    adq_fase: dict[str, float] = defaultdict(float)
+
+    for rec in comp_rows:
+        fase = str(rec.get('fase') or '').strip()
+        fase = _FASE_ALIAS_C.get(fase, fase)
+        if fase not in ('4.1', '4.2', '4.2 ADICIONAL', '5.0'): continue
+        iid = rec.get('item_id')
+        fc  = id_to_fc.get(iid, 'OUTRO')
+        fc  = _FUNCAO_CANON_RI.get(fc, fc)
+        if fc not in _FUNCOES_REVENDA: continue
+        qtd = float(rec.get('qtd_recebida') or 0)
+        vu  = float(rec.get('valor_unitario') or 0)
+        if qtd <= 0 or vu <= 0: continue
+        adq_fase[fase] += qtd * vu
+        fifo_fc[fc].append([qtd, vu])  # mutável para consumo
+
+    # 3. Topologia: AP qty por (fase_norm, uf, kit_num, funcao)
+    topo_rows = []
+    offset = 0
+    while True:
+        r = _sb.table('topologia_kit').select('fase,uf,kit_num,funcao,qtd').range(offset, offset + 999).execute()
+        if not r.data: break
+        topo_rows.extend(r.data); offset += 1000
+        if len(r.data) < 1000: break
+
+    topo_map: dict = {}
+    for tr in topo_rows:
+        fc = str(tr.get('funcao') or '').strip().upper()
+        fc = _FUNCAO_CANON_RI.get(fc, fc)
+        if fc not in _FUNCOES_REVENDA: continue
+        fn = _norm_fase_ri(tr['fase'])
+        uf_t = str(tr.get('uf') or '').strip().upper()
+        kn = int(float(tr['kit_num'])) if tr.get('kit_num') is not None else 0
+        key = (fn, uf_t, kn, fc)
+        topo_map[key] = topo_map.get(key, 0) + float(tr.get('qtd') or 0)
+
+    def _topo_qty(fase, uf, kit, fc):
+        if kit <= 0: return 0
+        if (fase, uf, kit, fc) in topo_map: return topo_map[(fase, uf, kit, fc)]
+        for (fn, _, kn, fcc), v in topo_map.items():
+            if fn == fase and kn == kit and fcc == fc: return v
+        return 0
+
+    # 4. Circuitos: consumo por fase (instalados × topologia)
+    circ_rows = []
+    offset = 0
+    while True:
+        r = _sb.table('circuitos_ri').select(
+            'fase_raw,uf,fabricante,status,kit_plan,aps_plan,kit_impl,aps_impl'
+        ).range(offset, offset + 999).execute()
+        if not r.data: break
+        circ_rows.extend(r.data); offset += 1000
+        if len(r.data) < 1000: break
+
+    cons_fc_fase: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+
+    for rec in circ_rows:
+        fase_r = str(rec.get('fase_raw') or '').strip()
+        if fase_r.upper().strip() in _FASE_EXC_RI: continue
+        fab = str(rec.get('fabricante') or '').strip().upper()
+        if fab in _FAB_EXC_RI: continue
+        status = str(rec.get('status') or '').strip()
+        if status not in _STATUS_INST_RI: continue
+        fn = _norm_fase_ri(fase_r)
+        uf = str(rec.get('uf') or '').strip().upper()
+        kit_i = int(float(rec.get('kit_impl') or 0))
+        kit_p = int(float(rec.get('kit_plan') or 0))
+        kit = kit_i if kit_i > 0 else kit_p
+        aps = int(float(rec.get('aps_impl') or 0)) if kit_i > 0 else int(float(rec.get('aps_plan') or 0))
+        if kit <= 0: continue
+        for fc in _FUNCOES_REVENDA:
+            qtd = _topo_qty(fn, uf, kit, fc)
+            if fc in ('AP', 'INJETOR') and aps > 0:
+                qtd += aps
+            if qtd > 0:
+                cons_fc_fase[fn][fc] += qtd
+
+    # 5. Aplicar FIFO em ordem cronológica de fases: 4.1 → 4.2 → 4.2 ADICIONAL → 5.0
+    fifo_snap = {fc: list(slots) for fc, slots in fifo_fc.items()}
+    cons_fase: dict[str, float] = {}
+
+    for fase_target in ('4.1', '4.2', '4.2 ADICIONAL', '5.0'):
+        total_cons = 0.0
+        for fc, qtd_cons in cons_fc_fase.get(fase_target, {}).items():
+            remaining = qtd_cons
+            for slot in fifo_snap.get(fc, []):
+                if remaining <= 0: break
+                used = min(remaining, slot[0])
+                total_cons += used * slot[1]
+                slot[0] -= used
+                remaining -= used
+        cons_fase[fase_target] = total_cons
+
+    return dict(adq_fase), cons_fase
+
 def _norm_fase_ri(f):
     f = str(f).strip().upper()
     if 'ADIC' in f: return '4.2 ADICIONAL'
@@ -552,66 +693,68 @@ with tab_geral:
         fig_mg.update_yaxes(ticksuffix="M", tickprefix="R$ ")
         st.plotly_chart(fig_mg, use_container_width=True)
 
-    # ── Dashboard: Adquirido × Consumido × A instalar ────────────────────────
+    # ── Dashboard: Adquirido × Consumido × A instalar (FIFO) ─────────────────
     st.markdown("---")
     st.markdown("#### Equipamentos RI — Adquirido × Consumido × A instalar")
 
-    _est = carregar_estoque_ri()  # {label: {consumo, revenda, total}}
-    # Reverse label→fase
-    _label_to_fase = {v2: k for k, v2 in FASE_TO_LABEL.items()}
-    _adq_fase = {_label_to_fase.get(lbl, lbl): d["total"] for lbl, d in _est.items()}
-
-    # Consumido = custo_equip_cmv de escolas com RI instalada
-    _df_inst = df[df["data_inst_ri"].notna() & (df["custo_equip_cmv"] > 0)]
-    _cons_fase = _df_inst.groupby("fase")["custo_equip_cmv"].sum().to_dict()
+    _adq_fase_fifo, _cons_fase_fifo = carregar_equipamentos_fifo()
 
     fases_eq = [f for f in FASE_ORDER if f in fases_sel]
     _rows_eq = []
     for _fase in fases_eq:
-        _adq  = _adq_fase.get(_fase, 0)
-        _cons = _cons_fase.get(_fase, 0)
-        _saldo = max(0.0, _adq - _cons)
+        _adq  = _adq_fase_fifo.get(_fase, 0)
+        _cons = _cons_fase_fifo.get(_fase, 0)
+        _saldo = _adq - _cons
         _rows_eq.append({
-            "fase":     FASE_LABELS.get(_fase, _fase),
-            "adquirido":   _adq,
-            "consumido":   _cons,
-            "saldo":       _saldo,
+            "fase":      FASE_LABELS.get(_fase, _fase),
+            "adquirido": _adq,
+            "consumido": _cons,
+            "saldo":     _saldo,
+            "negativo":  _saldo < 0,
         })
     df_eq = pd.DataFrame(_rows_eq)
 
     _adq_tot  = df_eq["adquirido"].sum()
     _cons_tot = df_eq["consumido"].sum()
-    _saldo_tot = df_eq["saldo"].sum()
+    _saldo_tot = _adq_tot - _cons_tot
     _pct_cons = _cons_tot / _adq_tot * 100 if _adq_tot > 0 else 0
 
-    eq1, eq2, eq3, eq4 = st.columns(4)
-    eq1.metric("Adquirido (recebido)",    brl(_adq_tot,   milhoes=True))
-    eq2.metric("Consumido (instalado)",   brl(_cons_tot,  milhoes=True),
+    eq1, eq2, eq3 = st.columns(3)
+    eq1.metric("Adquirido (revenda)",   brl(_adq_tot,   milhoes=True))
+    eq2.metric("Consumido FIFO",        brl(_cons_tot,  milhoes=True),
                delta=f"{_pct_cons:.0f}% do adquirido")
-    eq3.metric("Saldo disponível",        brl(_saldo_tot, milhoes=True),
-               delta=f"{100-_pct_cons:.0f}% do adquirido")
-    eq4.metric("Escolas com RI instalada", f"{int(_df_inst['inep'].nunique()):,}".replace(",", "."))
+    eq3.metric("Saldo disponível",      brl(_saldo_tot, milhoes=True),
+               delta=f"{100-_pct_cons:.0f}% do adquirido",
+               delta_color="normal" if _saldo_tot >= 0 else "inverse")
 
     fig_eq = go.Figure()
+    # Consumido (empilhado)
     fig_eq.add_bar(
-        name="Consumido",
+        name="Consumido (FIFO)",
         x=df_eq["fase"], y=df_eq["consumido"] / 1e6,
         marker_color=TEAL,
         text=[f"R$ {v:.1f}M" for v in df_eq["consumido"] / 1e6],
         textposition="inside", textfont=dict(color="white", size=10),
     )
+    # Saldo — vermelho se negativo (consumido > adquirido)
+    saldo_cores = [ROJO if neg else ACCENT for neg in df_eq["negativo"]]
+    saldo_abs   = df_eq["saldo"].abs() / 1e6
+    saldo_labels = [
+        f"🔴 −R$ {v:.1f}M" if neg else f"R$ {v:.1f}M"
+        for v, neg in zip(saldo_abs, df_eq["negativo"])
+    ]
     fig_eq.add_bar(
-        name="Saldo (a instalar)",
-        x=df_eq["fase"], y=df_eq["saldo"] / 1e6,
-        marker_color=ACCENT,
-        text=[f"R$ {v:.1f}M" for v in df_eq["saldo"] / 1e6],
-        textposition="inside", textfont=dict(color=DARK, size=10),
+        name="Saldo / Excesso",
+        x=df_eq["fase"], y=saldo_abs,
+        marker_color=saldo_cores,
+        text=saldo_labels,
+        textposition="inside", textfont=dict(color="white", size=10),
     )
     fig_eq.update_layout(barmode="stack")
-    base_layout(fig_eq, "Equipamentos RI — Consumido × Saldo por Fase (R$ milhões)", height=340)
+    base_layout(fig_eq, "Equipamentos RI — Adquirido × Consumido (FIFO) por Fase (R$ M)", height=360)
     fig_eq.update_yaxes(ticksuffix="M", tickprefix="R$ ")
     fig_eq.add_annotation(
-        text="Consumido = custo CMV de escolas com RI instalada · Saldo = adquirido − consumido",
+        text="Consumido = FIFO por função (AP, Rack, Switch…) × escolas instaladas · 🔴 = consumido > adquirido",
         xref="paper", yref="paper", x=1, y=-0.08,
         showarrow=False, font=dict(size=9, color=SLATE), xanchor="right",
     )
