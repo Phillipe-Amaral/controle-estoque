@@ -408,31 +408,38 @@ def carregar_aps_ri():
         if st_val in _STATUS_SUSP_RI: continue
         fase = row['fase']
         uf   = str(row.get('uf') or '').strip().upper()
-        inst = st_val in _STATUS_INST_RI
+        inst  = st_val in _STATUS_INST_RI
         exec_ = st_val in _STATUS_EXEC_RI
 
-        # Previsto: kit impl se instalado, kit plan caso contrário
-        kit_p = int(row['kit_impl']) if inst and row['kit_impl'] > 0 else int(row['kit_plan'])
-        aps_p = int(row['aps_impl']) if inst and row['aps_impl'] > 0 else int(row['aps_plan'])
-        ap_prev = _ap_kit(fase, uf, kit_p) + aps_p
+        kp = int(row['kit_plan'])
+        ki = int(row['kit_impl']) if row['kit_impl'] > 0 else 0
+        ap_p = int(row['aps_plan'])
+        ap_i = int(row['aps_impl'])
 
-        # Instalado: quando kit_impl=0/None, usa kit_plan como fallback
+        # 1. AP previsto total na fase (kit_plan de TODAS as escolas ativas/a executar)
+        ap_prev_total = _ap_kit(fase, uf, kp) + ap_p
+
+        # 2. AP previsto dentre instaladas (kit_plan das escolas já instaladas)
+        ap_prev_inst = (_ap_kit(fase, uf, kp) + ap_p) if inst else 0
+
+        # 3. AP real dentre instaladas (kit_impl ou kit_plan fallback + aps_impl)
         if inst:
-            kit_i = int(row['kit_impl']) if row['kit_impl'] > 0 else int(row['kit_plan'])
-            ap_inst = _ap_kit(fase, uf, kit_i) + int(row['aps_impl'])
+            kit_real = ki if ki > 0 else kp
+            ap_real_inst = _ap_kit(fase, uf, kit_real) + ap_i
         else:
-            ap_inst = 0
+            ap_real_inst = 0
 
-        # A instalar (a executar)
-        ap_exec = (_ap_kit(fase, uf, int(row['kit_plan'])) + int(row['aps_plan'])) if exec_ else 0
+        # 4. AP ainda a instalar (escolas com status a executar, pelo kit_plan)
+        ap_a_instalar = (_ap_kit(fase, uf, kp) + ap_p) if exec_ else 0
 
         records.append({
             'fase': fase, 'uf': uf,
             'n_inst': 1 if inst else 0,
             'n_exec': 1 if exec_ else 0,
-            'ap_previsto': ap_prev,
-            'ap_instalado': ap_inst,
-            'ap_a_instalar': ap_exec,
+            'ap_prev_total':   ap_prev_total,
+            'ap_prev_inst':    ap_prev_inst,
+            'ap_real_inst':    ap_real_inst,
+            'ap_a_instalar':   ap_a_instalar,
         })
 
     return pd.DataFrame(records)
@@ -1024,77 +1031,67 @@ with tab_ri:
         if ufs_sel:   df_aps = df_aps[df_aps['uf'].isin(ufs_sel)]
 
         agg_ap = df_aps.groupby('fase').agg(
-            n_escolas=('ap_previsto', 'count'),
+            n_escolas=('n_inst', 'count'),
             n_inst=('n_inst', 'sum'),
             n_exec=('n_exec', 'sum'),
-            ap_previsto=('ap_previsto', 'sum'),
-            ap_instalado=('ap_instalado', 'sum'),
+            ap_prev_total=('ap_prev_total', 'sum'),
+            ap_prev_inst=('ap_prev_inst', 'sum'),
+            ap_real_inst=('ap_real_inst', 'sum'),
             ap_a_instalar=('ap_a_instalar', 'sum'),
         ).reset_index()
-        agg_ap['media_prev'] = (agg_ap['ap_previsto'] / agg_ap['n_escolas'].clip(lower=1)).round(2)
-        agg_ap['media_inst'] = (agg_ap['ap_instalado'] / agg_ap['n_inst'].clip(lower=1)).round(2)
         agg_ap = agg_ap[agg_ap['fase'].isin(FASE_ORDER)].sort_values(
             'fase', key=lambda s: s.map({f: i for i, f in enumerate(FASE_ORDER)}))
 
+        def _fmt(n): return f"{int(n):,}".replace(',','.')
+
         ka1, ka2, ka3, ka4 = st.columns(4)
-        ka1.metric("AP's Previstos",    f"{int(agg_ap['ap_previsto'].sum()):,}".replace(',','.'))
-        ka2.metric("AP's Instalados",   f"{int(agg_ap['ap_instalado'].sum()):,}".replace(',','.'))
-        ka3.metric("A Instalar",        f"{int(agg_ap['ap_a_instalar'].sum()):,}".replace(',','.'))
-        total_inst = int(agg_ap['n_inst'].sum())
-        ka4.metric("Média AP/escola (inst.)",
-                   f"{agg_ap['ap_instalado'].sum() / max(total_inst, 1):.2f}")
+        ka1.metric("APs previstos na fase",          _fmt(agg_ap['ap_prev_total'].sum()))
+        ka2.metric("APs previstos (escolas inst.)",  _fmt(agg_ap['ap_prev_inst'].sum()))
+        ka3.metric("APs reais instalados",           _fmt(agg_ap['ap_real_inst'].sum()))
+        ka4.metric("APs ainda a instalar",           _fmt(agg_ap['ap_a_instalar'].sum()))
 
         labels_ap = agg_ap['fase'].map(lambda f: FASE_LABELS.get(f, f))
         fig_aps = go.Figure()
-        fig_aps.add_bar(name="AP Previsto", x=labels_ap, y=agg_ap['ap_previsto'],
+        fig_aps.add_bar(name="Previsto na fase", x=labels_ap, y=agg_ap['ap_prev_total'],
                         marker_color=SLATE,
-                        text=agg_ap['ap_previsto'].astype(int), textposition='outside',
+                        text=agg_ap['ap_prev_total'].astype(int), textposition='outside',
                         textfont=dict(size=10))
-        fig_aps.add_bar(name="AP Instalado", x=labels_ap, y=agg_ap['ap_instalado'],
+        fig_aps.add_bar(name="Previsto (inst.)", x=labels_ap, y=agg_ap['ap_prev_inst'],
+                        marker_color="#8FA8C8",
+                        text=agg_ap['ap_prev_inst'].astype(int), textposition='outside',
+                        textfont=dict(size=10))
+        fig_aps.add_bar(name="Real instalado", x=labels_ap, y=agg_ap['ap_real_inst'],
                         marker_color=ACCENT,
-                        text=agg_ap['ap_instalado'].astype(int), textposition='outside',
+                        text=agg_ap['ap_real_inst'].astype(int), textposition='outside',
                         textfont=dict(size=10))
-        fig_aps.add_bar(name="A Instalar", x=labels_ap, y=agg_ap['ap_a_instalar'],
+        fig_aps.add_bar(name="A instalar", x=labels_ap, y=agg_ap['ap_a_instalar'],
                         marker_color=AZUL,
                         text=agg_ap['ap_a_instalar'].astype(int), textposition='outside',
                         textfont=dict(size=10))
         fig_aps.update_layout(barmode='group', xaxis_type='category')
-        base_layout(fig_aps, "APs por Fase: Previsto × Instalado × A Instalar", height=360)
+        base_layout(fig_aps, "APs por Fase: Previsto × Real Instalado × A Instalar", height=380)
         st.plotly_chart(fig_aps, use_container_width=True)
 
-        col_ap1, col_ap2 = st.columns(2)
-        with col_ap1:
-            fig_med = go.Figure()
-            fig_med.add_bar(name="Média Previsto", x=labels_ap, y=agg_ap['media_prev'],
-                            marker_color=SLATE,
-                            text=agg_ap['media_prev'].round(1), textposition='outside',
-                            textfont=dict(size=10))
-            fig_med.add_bar(name="Média Instalado", x=labels_ap, y=agg_ap['media_inst'],
-                            marker_color=TEAL,
-                            text=agg_ap['media_inst'].round(1), textposition='outside',
-                            textfont=dict(size=10))
-            fig_med.update_layout(barmode='group', xaxis_type='category')
-            base_layout(fig_med, "Média de APs/Escola: Previsto × Instalado", height=320)
-            st.plotly_chart(fig_med, use_container_width=True)
-
-        with col_ap2:
-            agg_uf = df_aps.groupby(['fase', 'uf']).agg(
-                ap_previsto=('ap_previsto', 'sum'),
-                ap_instalado=('ap_instalado', 'sum'),
-                ap_a_instalar=('ap_a_instalar', 'sum'),
-                n_inst=('n_inst', 'sum'),
-            ).reset_index()
-            agg_uf['media_ap_inst'] = (agg_uf['ap_instalado'] / agg_uf['n_inst'].clip(lower=1)).round(1)
-            st.dataframe(
-                agg_uf.rename(columns={
-                    'fase': 'Fase', 'uf': 'UF',
-                    'ap_previsto': 'AP Previsto', 'ap_instalado': 'AP Instalado',
-                    'ap_a_instalar': 'A Instalar', 'n_inst': 'Escolas Inst.',
-                    'media_ap_inst': 'Média AP Inst.'
-                }).style.format({'AP Previsto': '{:,.0f}', 'AP Instalado': '{:,.0f}',
-                                 'A Instalar': '{:,.0f}', 'Média AP Inst.': '{:.1f}'}),
-                use_container_width=True, hide_index=True, height=320
-            )
+        # Tabela por Fase × UF
+        agg_uf = df_aps.groupby(['fase', 'uf']).agg(
+            n_inst=('n_inst', 'sum'),
+            ap_prev_total=('ap_prev_total', 'sum'),
+            ap_prev_inst=('ap_prev_inst', 'sum'),
+            ap_real_inst=('ap_real_inst', 'sum'),
+            ap_a_instalar=('ap_a_instalar', 'sum'),
+        ).reset_index()
+        st.dataframe(
+            agg_uf.rename(columns={
+                'fase': 'Fase', 'uf': 'UF', 'n_inst': 'Escolas Inst.',
+                'ap_prev_total': 'AP Prev. Fase', 'ap_prev_inst': 'AP Prev. (inst.)',
+                'ap_real_inst': 'AP Real Inst.', 'ap_a_instalar': 'A Instalar',
+            }).style.format({
+                'AP Prev. Fase': '{:,.0f}', 'AP Prev. (inst.)': '{:,.0f}',
+                'AP Real Inst.': '{:,.0f}', 'A Instalar': '{:,.0f}',
+            }),
+            use_container_width=True, hide_index=True, height=350
+        )
+        st.caption("Previsto fase = todos ativas+a executar (kit_plan) · Previsto inst. = escolas instaladas (kit_plan) · Real = kit_impl ou kit_plan fallback + APs adicionais · A instalar = escolas a executar (kit_plan)")
     else:
         st.info("Dados de APs RI não disponíveis.")
 
