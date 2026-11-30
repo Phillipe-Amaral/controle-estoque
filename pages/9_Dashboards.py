@@ -1,5 +1,5 @@
 """Dashboards Board EACE — acompanhamento executivo por fase."""
-import sys, pathlib
+import sys, pathlib, re
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 import streamlit as st
 from supabase import create_client
