@@ -229,6 +229,23 @@ def _item_to_funcao_dash(nome):
     return n
 
 @st.cache_data(ttl=600)
+def carregar_total_aps() -> int:
+    """Conta o total de APs instalados a partir das baixas (execucao_itens)."""
+    _sb = get_client()
+    itens_r = _sb.table('itens').select('id,nome').execute().data or []
+    ids_ap = [i['id'] for i in itens_r if _item_to_funcao_dash(i['nome']) == 'AP']
+    if not ids_ap:
+        return 0
+    total, offset = 0, 0
+    while True:
+        rows = _sb.table('execucao_itens').select('qtd').in_('item_id', ids_ap).range(offset, offset + 999).execute().data
+        total += sum(float(r.get('qtd') or 0) for r in rows)
+        if len(rows) < 1000:
+            break
+        offset += 1000
+    return int(total)
+
+@st.cache_data(ttl=600)
 def carregar_equipamentos_fifo():
     """FIFO para Equipamentos RI: adquirido e consumido por fase (apenas itens revenda)."""
     _sb = get_client()
@@ -510,7 +527,7 @@ with tab_geral:
     # ── KPIs ──────────────────────────────────────────────────────────────────
     ri_inst  = int(df["data_inst_ri"].notna().sum()) if "data_inst_ri" in df else 0
     re_inst  = int(df["data_inst_re"].notna().sum()) if "data_inst_re" in df else 0
-    aps_tot  = int(df["aps_ad_impl"].sum())
+    aps_tot  = carregar_total_aps()
     rec_parc = float(df["receita_parcial"].sum())
     cst_parc = float(df["custo_parcial"].sum())
     mrg_parc = float(df["margem_parcial"].sum())
