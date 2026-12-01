@@ -62,7 +62,7 @@ def get_client():
 
 sb = get_client()
 
-FASE_ALIAS = {"4.2 Adicional": "4.2 ADICIONAL", "4.2 adicional": "4.2 ADICIONAL"}
+FASE_ALIAS = {"4.2 Adicional": "4.2 ADICIONAL", "4.2 adicional": "4.2 ADICIONAL", "4.2 MA": "4.2 MA"}
 FASE_TO_LABEL = {"4.1": "Fase 4.1", "4.2": "Fase 4.2", "4.2 ADICIONAL": "Fase 4.2 Ad.", "5.0": "Fase 5.0"}
 
 _CONSUMO_IDS: set | None = None
@@ -120,6 +120,7 @@ def _status_re_excluido(s: str) -> bool:
 def carregar_dados_re_supabase():
     """Carrega dados de análise RE do Supabase (financeiro_inep)."""
     cols = "inep,uf,municipio,fase,custo_mensal_re_real,custo_inst_re_real,custo_24m_re_real,classificacao_re,fornecedor_re,velocidade_re,localizacao_re,status_contratacao_re"
+    # inep já está incluído acima para o override de fase via escolas
     rows_all, offset = [], 0
     while True:
         r = sb.table("financeiro_inep").select(cols).range(offset, offset + 999).execute()
@@ -143,8 +144,10 @@ def carregar_dados_re_supabase():
         clf = str(rec.get("classificacao_re") or "").strip().title() or "Não informado"
         loc = str(rec.get("localizacao_re") or "").strip().upper() or "NÃO INFORMADO"
         status_re = str(rec.get("status_contratacao_re") or "").strip().lower()
+        fase_raw = str(rec.get("fase") or "").strip()
         rows.append({
-            "fase":         str(rec.get("fase") or "").strip(),
+            "inep":         str(rec.get("inep") or "").strip(),
+            "fase":         fase_raw,
             "uf":           str(uf).strip(),
             "municipio":    str(rec.get("municipio") or "").strip(),
             "velocidade":   vel_num,
@@ -157,7 +160,12 @@ def carregar_dados_re_supabase():
             "localizacao":  loc,
             "status_re":    status_re,
         })
-    return pd.DataFrame(rows)
+    df_re = pd.DataFrame(rows)
+    if not df_re.empty:
+        esc_fase = _carregar_escolas_fase()
+        df_re["fase"] = df_re["inep"].astype(str).map(esc_fase).fillna(df_re["fase"]) if "inep" in df_re.columns else df_re["fase"]
+        df_re["fase"] = df_re["fase"].map(lambda f: FASE_ALIAS.get(f, f))
+    return df_re
 
 # Colunas usadas pelo dashboard — evitar select("*") que causa RemoteProtocolError
 _COLS_FINANCEIRO = ",".join([
@@ -174,6 +182,18 @@ _COLS_FINANCEIRO = ",".join([
     "rec_mens_re_24m",
     "velocidade_re",
 ])
+
+@st.cache_data(ttl=600)
+def _carregar_escolas_fase() -> dict:
+    """Retorna {codigo_inep: fase_instalacao} da tabela escolas (fonte autoritativa de fase)."""
+    rows, offset = [], 0
+    while True:
+        r = sb.table("escolas").select("codigo_inep,fase_instalacao").range(offset, offset + 999).execute()
+        if not r.data: break
+        rows.extend(r.data)
+        if len(r.data) < 1000: break
+        offset += 1000
+    return {str(row["codigo_inep"]).strip(): row["fase_instalacao"] for row in rows}
 
 @st.cache_data(ttl=600)
 def carregar_financeiro():
@@ -195,6 +215,10 @@ def carregar_financeiro():
         if c not in str_cols:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
     df["fase"] = df["fase"].fillna("").str.strip()
+    # Substituir fase pela fase autoritativa de escolas (onde disponível)
+    esc_fase = _carregar_escolas_fase()
+    df["fase"] = df["inep"].astype(str).map(esc_fase).fillna(df["fase"])
+    df["fase"] = df["fase"].map(lambda f: FASE_ALIAS.get(f, f))
     for col in ["data_inst_ri", "data_inst_re", "data_rdo"]:
         if col in df.columns:
             df[col] = pd.to_datetime(df[col], errors="coerce")
