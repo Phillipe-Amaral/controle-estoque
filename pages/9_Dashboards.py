@@ -329,19 +329,34 @@ def carregar_equipamentos_fifo():
         for e in esc_rows
     }
 
-    # 4. Consumo real: execucao_itens → quantidade por (fase, funcao)
+    # 4. Consumo real: execucao_itens (via execucoes.codigo_inep) → quantidade por (fase, funcao)
     cons_fc_fase: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     FASES_RI = ('4.1', '4.2', '4.2 ADICIONAL', '5.0')
+
+    # 4a. Mapa execucao_id → inep (via tabela execucoes)
+    exec_rows: list = []
+    offset = 0
+    while True:
+        r = _sb.table('execucoes').select('id,codigo_inep').range(offset, offset + 999).execute()
+        if not r.data: break
+        exec_rows.extend(r.data)
+        if len(r.data) < 1000: break
+        offset += 1000
+    execid_to_fase = {
+        str(e['id']): inep_to_fase.get(str(e.get('codigo_inep') or '').strip())
+        for e in exec_rows
+    }
+
+    # 4b. execucao_itens em lotes por item_id (apenas itens revenda)
     BATCH = 80
     for i in range(0, len(ids_revenda), BATCH):
         batch = ids_revenda[i:i + BATCH]
         offset = 0
         while True:
-            r = _sb.table('execucao_itens').select('item_id,inep,qtd').in_('item_id', batch).range(offset, offset + 999).execute()
+            r = _sb.table('execucao_itens').select('item_id,execucao_id,qtd').in_('item_id', batch).range(offset, offset + 999).execute()
             if not r.data: break
             for row in r.data:
-                inep_s = str(row.get('inep') or '').strip()
-                fase = inep_to_fase.get(inep_s)
+                fase = execid_to_fase.get(str(row.get('execucao_id') or ''))
                 if not fase or fase not in FASES_RI: continue
                 fc = id_to_fc.get(row.get('item_id'), 'OUTRO')
                 if fc not in _FUNCOES_REVENDA: continue
