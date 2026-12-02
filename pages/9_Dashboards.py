@@ -271,12 +271,21 @@ def carregar_total_aps() -> int:
 
 @st.cache_data(ttl=600)
 def carregar_equipamentos_fifo():
-    """FIFO para Equipamentos RI: adquirido e consumido por fase (apenas itens revenda)."""
+    """FIFO para Equipamentos RI: adquirido e consumido por fase (apenas itens revenda).
+    Consumo baseado em execucao_itens × escolas.fase_instalacao (fonte real, alinhada ao Painel Estoque).
+    """
     _sb = get_client()
+    from collections import defaultdict
 
-    # 1. Itens id→funcao
+    # 1. Itens id→funcao (canonizado)
     itens_r = _sb.table('itens').select('id,nome').execute()
-    id_to_fc = {i['id']: _item_to_funcao_dash(i['nome']) for i in (itens_r.data or [])}
+    id_to_fc: dict = {}
+    ids_revenda: list = []
+    for i in (itens_r.data or []):
+        fc = _FUNCAO_CANON_RI.get(_item_to_funcao_dash(i['nome']), _item_to_funcao_dash(i['nome']))
+        id_to_fc[i['id']] = fc
+        if fc in _FUNCOES_REVENDA:
+            ids_revenda.append(i['id'])
 
     # 2. Compras: FIFO global por funcao (sorted by data_pedido, oldest first)
     comp_rows = []
@@ -289,7 +298,6 @@ def carregar_equipamentos_fifo():
         if len(r.data) < 1000: break
         offset += 1000
 
-    from collections import defaultdict
     fifo_fc: dict[str, list] = defaultdict(list)
     adq_fase: dict[str, float] = defaultdict(float)
 
@@ -299,80 +307,53 @@ def carregar_equipamentos_fifo():
         if fase not in ('4.1', '4.2', '4.2 ADICIONAL', '5.0'): continue
         iid = rec.get('item_id')
         fc  = id_to_fc.get(iid, 'OUTRO')
-        fc  = _FUNCAO_CANON_RI.get(fc, fc)
         if fc not in _FUNCOES_REVENDA: continue
         qtd = float(rec.get('qtd_recebida') or 0)
         vu  = float(rec.get('valor_unitario') or 0)
         if qtd <= 0 or vu <= 0: continue
         adq_fase[fase] += qtd * vu
-        fifo_fc[fc].append([qtd, vu])  # mutável para consumo
+        fifo_fc[fc].append([qtd, vu])
 
-    # 3. Topologia: AP qty por (fase_norm, uf, kit_num, funcao)
-    topo_rows = []
+    # 3. Escolas: inep→fase autoritativa
+    esc_rows: list = []
     offset = 0
     while True:
-        r = _sb.table('topologia_kit').select('fase,uf,kit_num,funcao,qtd').range(offset, offset + 999).execute()
+        r = _sb.table('escolas').select('codigo_inep,fase_instalacao').range(offset, offset + 999).execute()
         if not r.data: break
-        topo_rows.extend(r.data); offset += 1000
+        esc_rows.extend(r.data)
         if len(r.data) < 1000: break
+        offset += 1000
+    _ESC_ALIAS = {'4.2 Adicional': '4.2 ADICIONAL', '4.2 adicional': '4.2 ADICIONAL'}
+    inep_to_fase = {
+        str(e['codigo_inep']).strip(): _ESC_ALIAS.get(e['fase_instalacao'], e['fase_instalacao'])
+        for e in esc_rows
+    }
 
-    topo_map: dict = {}
-    for tr in topo_rows:
-        fc = str(tr.get('funcao') or '').strip().upper()
-        fc = _FUNCAO_CANON_RI.get(fc, fc)
-        if fc not in _FUNCOES_REVENDA: continue
-        fn = _norm_fase_ri(tr['fase'])
-        uf_t = str(tr.get('uf') or '').strip().upper()
-        kn = int(float(tr['kit_num'])) if tr.get('kit_num') is not None else 0
-        key = (fn, uf_t, kn, fc)
-        topo_map[key] = topo_map.get(key, 0) + float(tr.get('qtd') or 0)
-
-    def _topo_qty(fase, uf, kit, fc):
-        if kit <= 0: return 0
-        if (fase, uf, kit, fc) in topo_map: return topo_map[(fase, uf, kit, fc)]
-        for (fn, _, kn, fcc), v in topo_map.items():
-            if fn == fase and kn == kit and fcc == fc: return v
-        return 0
-
-    # 4. Circuitos: consumo por fase (instalados × topologia)
-    circ_rows = []
-    offset = 0
-    while True:
-        r = _sb.table('circuitos_ri').select(
-            'fase_raw,uf,fabricante,status,kit_plan,aps_plan,kit_impl,aps_impl'
-        ).range(offset, offset + 999).execute()
-        if not r.data: break
-        circ_rows.extend(r.data); offset += 1000
-        if len(r.data) < 1000: break
-
+    # 4. Consumo real: execucao_itens → quantidade por (fase, funcao)
     cons_fc_fase: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-
-    for rec in circ_rows:
-        fase_r = str(rec.get('fase_raw') or '').strip()
-        if fase_r.upper().strip() in _FASE_EXC_RI: continue
-        fab = str(rec.get('fabricante') or '').strip().upper()
-        if fab in _FAB_EXC_RI: continue
-        status = str(rec.get('status') or '').strip()
-        if status not in _STATUS_INST_RI: continue
-        fn = _norm_fase_ri(fase_r)
-        uf = str(rec.get('uf') or '').strip().upper()
-        kit_i = int(float(rec.get('kit_impl') or 0))
-        kit_p = int(float(rec.get('kit_plan') or 0))
-        kit = kit_i if kit_i > 0 else kit_p
-        aps = int(float(rec.get('aps_impl') or 0)) if kit_i > 0 else int(float(rec.get('aps_plan') or 0))
-        if kit <= 0: continue
-        for fc in _FUNCOES_REVENDA:
-            qtd = _topo_qty(fn, uf, kit, fc)
-            if fc in ('AP', 'INJETOR') and aps > 0:
-                qtd += aps
-            if qtd > 0:
-                cons_fc_fase[fn][fc] += qtd
+    FASES_RI = ('4.1', '4.2', '4.2 ADICIONAL', '5.0')
+    BATCH = 80
+    for i in range(0, len(ids_revenda), BATCH):
+        batch = ids_revenda[i:i + BATCH]
+        offset = 0
+        while True:
+            r = _sb.table('execucao_itens').select('item_id,inep,qtd').in_('item_id', batch).range(offset, offset + 999).execute()
+            if not r.data: break
+            for row in r.data:
+                inep_s = str(row.get('inep') or '').strip()
+                fase = inep_to_fase.get(inep_s)
+                if not fase or fase not in FASES_RI: continue
+                fc = id_to_fc.get(row.get('item_id'), 'OUTRO')
+                if fc not in _FUNCOES_REVENDA: continue
+                cons_fc_fase[fase][fc] += float(row.get('qtd') or 0)
+            if len(r.data) < 1000: break
+            offset += 1000
 
     # 5. Aplicar FIFO em ordem cronológica de fases: 4.1 → 4.2 → 4.2 ADICIONAL → 5.0
     fifo_snap = {fc: list(slots) for fc, slots in fifo_fc.items()}
     cons_fase: dict[str, float] = {}
 
-    for fase_target in ('4.1', '4.2', '4.2 ADICIONAL', '5.0'):
+    for fase_target in FASES_RI:
         total_cons = 0.0
         for fc, qtd_cons in cons_fc_fase.get(fase_target, {}).items():
             remaining = qtd_cons
