@@ -392,7 +392,9 @@ def _norm_fase_ri(f):
 
 @st.cache_data(ttl=600)
 def carregar_aps_ri():
-    """AP previsto × instalado × a instalar por escola (circuitos_ri + topologia_kit)."""
+    """AP previsto × instalado × a instalar por escola (circuitos_ri + topologia_kit).
+    Fase determinada por escolas.fase_instalacao (fonte autoritativa).
+    """
     _sb = get_client()
     _FAB_EXC = {'BITNET'}
     _FASE_EXC = {'PROJETO KONEKTA - ESCOLAS MA'}
@@ -400,7 +402,7 @@ def carregar_aps_ri():
     rows, page = [], 0
     while True:
         r = _sb.table('circuitos_ri').select(
-            'fase_raw,uf,fabricante,status,kit_plan,aps_plan,kit_impl,aps_impl'
+            'codigo_inep,fase_raw,uf,fabricante,status,kit_plan,aps_plan,kit_impl,aps_impl'
         ).range(page * 1000, (page + 1) * 1000 - 1).execute()
         if not r.data: break
         rows.extend(r.data); page += 1
@@ -409,7 +411,16 @@ def carregar_aps_ri():
     if df_c.empty: return pd.DataFrame()
     df_c = df_c[~df_c['fase_raw'].str.upper().str.strip().isin(_FASE_EXC)]
     df_c = df_c[~df_c['fabricante'].fillna('').str.upper().str.strip().isin(_FAB_EXC)]
-    df_c['fase'] = df_c['fase_raw'].apply(_norm_fase_ri)
+    # Fase autoritativa de escolas (fallback para _norm_fase_ri quando INEP não encontrado)
+    _esc_fase = _carregar_escolas_fase()
+    _ESC_ALIAS_AP = {'4.2 Adicional': '4.2 ADICIONAL', '4.2 adicional': '4.2 ADICIONAL'}
+    def _fase_autoritativa(row):
+        inep = str(row.get('codigo_inep') or '').strip()
+        if inep and inep in _esc_fase:
+            f = _esc_fase[inep]
+            return _ESC_ALIAS_AP.get(f, f)
+        return _norm_fase_ri(row.get('fase_raw', ''))
+    df_c['fase'] = df_c.apply(_fase_autoritativa, axis=1)
     for c in ['kit_plan', 'aps_plan', 'kit_impl', 'aps_impl']:
         df_c[c] = pd.to_numeric(df_c[c], errors='coerce').fillna(0)
 
