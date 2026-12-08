@@ -148,6 +148,17 @@ def carregar_baixas():
 
     df["Função"] = df["item"].apply(get_funcao)
 
+    # Normaliza aliases de parceiros (mesmo fornecedor com nomes diferentes)
+    _PARCEIRO_ALIAS = {
+        "HT2":                                          "ATTEND",
+        "AXIONTECH COMERCIO E SERVICOS EM TECNOLOGIA LTDA": "ATTEND",
+        "INOVASERVICE SOLUÇÕES":                        "IUH! NORDESTE",
+        "INOVASERVICE SOLUCOES":                        "IUH! NORDESTE",
+        "NUHDIGITAL LTDA":                              "IUH! NORDESTE",
+    }
+    df["Parceiro_raw"] = df["parceiro"]
+    df["parceiro"] = df["parceiro"].map(lambda p: _PARCEIRO_ALIAS.get(str(p).strip(), str(p).strip()))
+
     # Monta coluna Topologia Usada a partir de escolas
     def _topo(row):
         fab  = row.get("fabricante", "")
