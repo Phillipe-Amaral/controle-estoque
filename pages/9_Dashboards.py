@@ -65,6 +65,27 @@ sb = get_client()
 FASE_ALIAS = {"4.2 Adicional": "4.2 ADICIONAL", "4.2 adicional": "4.2 ADICIONAL", "4.2 MA": "4.2 MA"}
 FASE_TO_LABEL = {"4.1": "Fase 4.1", "4.2": "Fase 4.2", "4.2 ADICIONAL": "Fase 4.2 Ad.", "5.0": "Fase 5.0"}
 
+# Aliases de parceiros — consolida nomes alternativos do mesmo fornecedor
+_PARCEIRO_ALIAS_MAP = {
+    'ATTEND':                 'AXIONTECH',
+    'HT2':                    'AXIONTECH',
+    'AXIONTECH':              'AXIONTECH',
+    'IUH! NORDESTE':          'NUHDIGITAL',
+    'INOVASERVICE':           'NUHDIGITAL',
+    'NUHDIGITAL LTDA':        'NUHDIGITAL',
+    'NUH DIGITAL':            'NUHDIGITAL',
+    'NUH! DIGITAL':           'NUHDIGITAL',
+    'NUHDIGITAL':             'NUHDIGITAL',
+}
+
+def _norm_parceiro(nome: str) -> str:
+    n = str(nome or '').strip()
+    nu = n.upper()
+    for k, v in _PARCEIRO_ALIAS_MAP.items():
+        if k.upper() in nu:
+            return v
+    return n or 'Sem Parceiro'
+
 _CONSUMO_IDS: set | None = None
 _CONSUMO_KEYWORDS = {"CABO", "ORGANIZADOR", "BANDEJA"}
 
@@ -381,6 +402,64 @@ def carregar_equipamentos_fifo():
         cons_fase[fase_target] = total_cons
 
     return dict(adq_fase), cons_fase
+
+@st.cache_data(ttl=600)
+def carregar_consumo_cabo_parceiro():
+    """Metros de cabo UTP consumidos por parceiro de instalação × fase."""
+    _sb = get_client()
+    _FASES_RI = ('4.1', '4.2', '4.2 ADICIONAL', '5.0')
+
+    # IDs de itens CABO (exclui organizador e bandeja)
+    itens_r = _sb.table('itens').select('id,nome').execute().data or []
+    ids_cabo = [
+        i['id'] for i in itens_r
+        if 'CABO' in str(i.get('nome', '')).upper()
+        and 'ORGANIZ' not in str(i.get('nome', '')).upper()
+        and 'BANDEJA' not in str(i.get('nome', '')).upper()
+    ]
+    if not ids_cabo:
+        return pd.DataFrame()
+
+    # Parceiros id→nome
+    parc_r = _sb.table('parceiros').select('id,nome').execute().data or []
+    id_to_parc = {p['id']: p['nome'] for p in parc_r}
+
+    # execucoes: id → (parceiro_nome, fase)
+    exec_rows, offset = [], 0
+    while True:
+        r = _sb.table('execucoes').select('id,parceiro_id,fase').range(offset, offset + 999).execute()
+        if not r.data: break
+        exec_rows.extend(r.data)
+        if len(r.data) < 1000: break
+        offset += 1000
+    execid_to_info = {
+        str(e['id']): (
+            _norm_parceiro(id_to_parc.get(e.get('parceiro_id'), '')),
+            _FASE_ALIAS_C.get(str(e.get('fase') or '').strip(), str(e.get('fase') or '').strip()),
+        )
+        for e in exec_rows
+    }
+
+    # execucao_itens: apenas itens CABO
+    records = []
+    BATCH = 80
+    for i in range(0, len(ids_cabo), BATCH):
+        batch = ids_cabo[i:i + BATCH]
+        offset = 0
+        while True:
+            r = _sb.table('execucao_itens').select('execucao_id,qtd').in_('item_id', batch).range(offset, offset + 999).execute()
+            if not r.data: break
+            for row in r.data:
+                parc, fase = execid_to_info.get(str(row.get('execucao_id') or ''), ('Sem Parceiro', ''))
+                if fase not in _FASES_RI: continue
+                records.append({'parceiro': parc, 'fase': fase, 'metros': float(row.get('qtd') or 0)})
+            if len(r.data) < 1000: break
+            offset += 1000
+
+    if not records:
+        return pd.DataFrame()
+    df = pd.DataFrame(records)
+    return df.groupby(['parceiro', 'fase'])['metros'].sum().reset_index()
 
 def _norm_fase_ri(f):
     f = str(f).strip().upper()
@@ -1147,6 +1226,45 @@ with tab_ri:
         st.caption("Previsto fase = todos ativas+a executar (kit_plan) · Previsto inst. = escolas instaladas (kit_plan) · Real = kit_impl ou kit_plan fallback + APs adicionais · A instalar = escolas a executar (kit_plan)")
     else:
         st.info("Dados de APs RI não disponíveis.")
+
+    # ── Consumo de Cabo por Parceiro ──────────────────────────────────────────
+    st.markdown("---")
+    st.markdown("#### Consumo de Cabo UTP por Parceiro de Instalação (m)")
+    df_cabo = carregar_consumo_cabo_parceiro()
+    if not df_cabo.empty:
+        df_cabo_f = df_cabo[df_cabo['fase'].isin(fases_sel)] if fases_sel else df_cabo
+        df_cabo_parc = (
+            df_cabo_f.groupby('parceiro')['metros']
+            .sum()
+            .reset_index()
+            .sort_values('metros', ascending=True)
+        )
+        total_cabo = df_cabo_parc['metros'].sum()
+        fig_cabo = go.Figure(go.Bar(
+            y=df_cabo_parc['parceiro'],
+            x=df_cabo_parc['metros'],
+            orientation='h',
+            marker_color=TEAL,
+            text=df_cabo_parc['metros'].apply(lambda v: f"{v:,.0f} m".replace(",", ".")),
+            textposition='outside',
+            textfont=dict(size=10, family="Segoe UI"),
+        ))
+        base_layout(
+            fig_cabo,
+            f"Cabo UTP Consumido por Parceiro — Total {total_cabo:,.0f} m".replace(",", "."),
+            height=max(300, len(df_cabo_parc) * 44),
+            showlegend=False,
+        )
+        fig_cabo.update_xaxes(ticksuffix=" m", showgrid=True, gridcolor="#f0f4f8")
+        fig_cabo.update_yaxes(showgrid=False, showline=False)
+        fig_cabo.add_annotation(
+            text="ATTEND = HT2 = AXIONTECH · IUH! NORDESTE = INOVASERVICE = NUHDIGITAL · Fonte: execucao_itens (itens CABO)",
+            xref="paper", yref="paper", x=1, y=-0.08,
+            showarrow=False, font=dict(size=9, color=SLATE), xanchor="right",
+        )
+        st.plotly_chart(fig_cabo, use_container_width=True)
+    else:
+        st.info("Sem dados de consumo de cabo registrados.")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # TAB 4 — LOGÍSTICA
