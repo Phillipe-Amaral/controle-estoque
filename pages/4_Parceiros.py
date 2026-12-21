@@ -7,6 +7,8 @@ from utils.tema_iuh import aplicar_tema, sidebar_logo, page_header
 
 st.set_page_config(page_title="Parceiros", page_icon="🤝", layout="wide")
 aplicar_tema()
+from utils.auth import requer_login
+requer_login("Parceiros")
 sidebar_logo("Parceiros")
 
 SUPABASE_URL = st.secrets["SUPABASE_URL"]

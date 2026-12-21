@@ -40,6 +40,8 @@ def _to_xlsx(df: pd.DataFrame) -> bytes:
 
 st.set_page_config(page_title="Previsão de Estoque | IUH Digital", page_icon="📦", layout="wide")
 aplicar_tema()
+from utils.auth import requer_login
+requer_login("Previsao_Estoque")
 
 SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_KEY"]

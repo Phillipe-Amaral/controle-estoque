@@ -10,6 +10,8 @@ from utils.tema_iuh import aplicar_tema, sidebar_logo, page_header
 
 st.set_page_config(page_title="Relatório de Baixas", page_icon="📋", layout="wide")
 aplicar_tema()
+from utils.auth import requer_login
+requer_login("Relatorio_Baixas")
 sidebar_logo("Relatório de Baixas")
 
 SUPABASE_URL = st.secrets["SUPABASE_URL"]

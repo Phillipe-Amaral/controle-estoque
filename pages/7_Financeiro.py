@@ -11,6 +11,8 @@ from utils.tema_iuh import aplicar_tema, sidebar_logo, page_header
 
 st.set_page_config(page_title="Financeiro | IUH Digital", page_icon="📊", layout="wide")
 aplicar_tema()
+from utils.auth import requer_login
+requer_login("Financeiro")
 
 SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
