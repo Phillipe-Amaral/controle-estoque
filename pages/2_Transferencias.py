@@ -259,6 +259,7 @@ with tab2:
         )
 
         linhas_sel = evento.selection.rows if hasattr(evento, "selection") else []
+        linhas_sel = [i for i in linhas_sel if i < len(df_pend)]
         ids_sel = df_pend.iloc[linhas_sel]["ID"].tolist() if linhas_sel else []
 
         # ── Aceite em lote ────────────────────────────────────────────────────
@@ -282,6 +283,7 @@ with tab2:
                     if ok_lote:
                         st.success(f"✅ {ok_lote} transferência(s) aceita(s)!")
                         st.cache_data.clear()
+                        st.session_state.pop("df_pend_sel", None)
                         st.rerun()
                     for err in erros_lote:
                         st.error(err)
