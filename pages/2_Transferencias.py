@@ -233,25 +233,61 @@ with tab1:
                 st.error(err)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ABA 2 — CONFIRMAR RECEBIMENTO (com aceite parcial)
+# ABA 2 — CONFIRMAR RECEBIMENTO
 # ══════════════════════════════════════════════════════════════════════════════
 with tab2:
     st.subheader("Confirmar ou rejeitar transferências pendentes")
 
     df_transf = carregar_transferencias()
-    df_pend = df_transf[df_transf["Status"] == "pendente"].copy()
+    df_pend = df_transf[df_transf["Status"] == "pendente"].copy().reset_index(drop=True)
 
     if df_pend.empty:
         st.success("✅ Nenhuma transferência aguardando confirmação!")
     else:
         st.warning(f"⏳ **{len(df_pend)} transferência(s) aguardando confirmação**")
-        st.dataframe(
-            df_pend[["ID","Origem","UF Origem","Fase Origem","Destino","UF Destino","Fase Destino","Item","Qtd","Motivo","Data"]],
-            use_container_width=True, hide_index=True
+
+        COLS_PEND = ["ID","Origem","UF Origem","Fase Origem","Destino","UF Destino","Fase Destino","Item","Qtd","Motivo","Data"]
+
+        # ── Tabela com seleção múltipla ───────────────────────────────────────
+        evento = st.dataframe(
+            df_pend[COLS_PEND],
+            use_container_width=True,
+            hide_index=True,
+            selection_mode="multi-row",
+            on_select="rerun",
+            key="df_pend_sel",
         )
 
+        linhas_sel = evento.selection.rows if hasattr(evento, "selection") else []
+        ids_sel = df_pend.iloc[linhas_sel]["ID"].tolist() if linhas_sel else []
+
+        # ── Aceite em lote ────────────────────────────────────────────────────
+        if ids_sel:
+            st.markdown(f"**{len(ids_sel)} linha(s) selecionada(s):** {ids_sel}")
+            c_btn, c_dt = st.columns([3, 1])
+            with c_dt:
+                data_lote = st.date_input("Data do aceite em lote", value=date.today(), key="dt_lote")
+            with c_btn:
+                if st.button(f"✅ Aceitar Total — {len(ids_sel)} transferência(s)", type="primary", use_container_width=True):
+                    ok_lote, erros_lote = 0, []
+                    for tid in ids_sel:
+                        try:
+                            sb.table("transferencias").update({
+                                "status":      "aceito",
+                                "data_aceite": str(data_lote),
+                            }).eq("id", int(tid)).execute()
+                            ok_lote += 1
+                        except Exception as e:
+                            erros_lote.append(f"#{tid}: {e}")
+                    if ok_lote:
+                        st.success(f"✅ {ok_lote} transferência(s) aceita(s)!")
+                        st.cache_data.clear()
+                        st.rerun()
+                    for err in erros_lote:
+                        st.error(err)
+
         st.markdown("---")
-        st.markdown("**Registrar decisão:**")
+        st.markdown("**Registrar decisão individual:**")
 
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -262,9 +298,23 @@ with tab2:
         with col3:
             data_aceite = st.date_input("Data", value=date.today(), key="dt_aceite")
 
-        # Buscar qtd original para pré-preencher
+        # ── Preview automático ao digitar o ID ───────────────────────────────
         transf_raw = get_transferencia_raw(int(id_sel)) if id_sel else None
         qtd_original = transf_raw["qtd"] if transf_raw else 1
+
+        if transf_raw:
+            row_preview = df_pend[df_pend["ID"] == int(id_sel)]
+            if not row_preview.empty:
+                r = row_preview.iloc[0]
+                st.info(
+                    f"**#{int(id_sel)}** · {r['Origem']} ({r['UF Origem']} / {r['Fase Origem']}) "
+                    f"→ {r['Destino']} ({r['UF Destino']} / {r['Fase Destino']}) · "
+                    f"**{r['Item']}** · Qtd original: **{int(qtd_original)}**"
+                )
+            else:
+                st.warning(f"⚠️ Transferência #{int(id_sel)} não está pendente (pode já ter sido processada).")
+        elif id_sel:
+            st.error(f"Transferência #{int(id_sel)} não encontrada.")
 
         if decisao == "aceito parcial":
             col_qtd, col_obs = st.columns([1, 2])
@@ -276,16 +326,16 @@ with tab2:
                     value=int(qtd_original),
                     step=1,
                     key="qtd_aceita",
-                    help=f"Qtd original da transferência: {qtd_original}"
+                    help=f"Qtd original: {qtd_original}",
                 )
             with col_obs:
                 obs_aceite = st.text_input("Observação (opcional)", key="obs_aceite_parc")
 
             qtd_restante = int(qtd_original) - int(qtd_aceita)
             if qtd_restante > 0:
-                st.info(f"📦 Serão aceitas **{qtd_aceita}** unidades. As **{qtd_restante}** restantes ficarão como **pendente** para complemento futuro.")
+                st.info(f"📦 Serão aceitas **{qtd_aceita}** unidades. As **{qtd_restante}** restantes ficarão **pendentes**.")
             else:
-                st.warning("A quantidade informada é igual ao total — use a opção 'aceito' para aceite completo.")
+                st.warning("Quantidade igual ao total — use 'aceito' para aceite completo.")
 
         elif decisao == "aceito":
             col_qtd2, col_obs2 = st.columns([1, 2])
@@ -296,7 +346,7 @@ with tab2:
                     value=int(qtd_original),
                     step=1,
                     key="qtd_aceita_full",
-                    help=f"Qtd original: {qtd_original}. Ajuste se houver divergência."
+                    help=f"Pré-preenchido com a qtd original ({qtd_original}). Ajuste se divergir.",
                 )
             with col_obs2:
                 obs_aceite = st.text_input("Observação (opcional)", key="obs_aceite_full")
@@ -305,7 +355,7 @@ with tab2:
 
         if st.button("✅ Confirmar Decisão", type="primary", use_container_width=True):
             if not transf_raw:
-                st.error(f"Transferência #{id_sel} não encontrada ou não está pendente.")
+                st.error(f"Transferência #{id_sel} não encontrada.")
             else:
                 try:
                     if decisao == "aceito":
@@ -317,20 +367,14 @@ with tab2:
                             motivo_atual = transf_raw.get("motivo") or ""
                             update_data["motivo"] = (motivo_atual + f" | Obs aceite: {obs_aceite}").strip(" |")
                         sb.table("transferencias").update(update_data).eq("id", int(id_sel)).execute()
-
-                        if qtd_rec != int(qtd_original):
-                            st.success(f"✅ Transferência #{id_sel} aceita com {qtd_rec} unidades (original: {qtd_original}).")
-                        else:
-                            st.success(f"✅ Transferência #{id_sel} aceita!")
+                        st.success(f"✅ Transferência #{id_sel} aceita com {qtd_rec} unidade(s).")
 
                     elif decisao == "aceito parcial":
-                        qtd_ac = int(qtd_aceita)
+                        qtd_ac   = int(qtd_aceita)
                         qtd_rest = int(qtd_original) - qtd_ac
-
                         if qtd_rest <= 0:
                             st.error("Para aceite total, use a opção 'aceito'.")
                         else:
-                            # Atualiza registro original com qtd aceita
                             motivo_orig = transf_raw.get("motivo") or ""
                             obs_str = f" | Aceite parcial: {qtd_ac}/{qtd_original}"
                             if obs_aceite:
@@ -341,17 +385,14 @@ with tab2:
                                 "data_aceite": str(data_aceite),
                                 "motivo":      (motivo_orig + obs_str).strip(" |"),
                             }).eq("id", int(id_sel)).execute()
-
-                            # Cria novo registro pendente para o saldo restante
                             novo = {k: transf_raw[k] for k in transf_raw if k not in ("id", "criado_em", "status", "data_aceite")}
                             novo["qtd"]    = qtd_rest
                             novo["status"] = "pendente"
                             novo["motivo"] = f"[SALDO PARCIAL de #{id_sel}] {motivo_orig}".strip()
                             sb.table("transferencias").insert(novo).execute()
+                            st.success(f"✅ Aceite parcial: **{qtd_ac}** aceitas, **{qtd_rest}** ficam pendentes.")
 
-                            st.success(f"✅ Aceite parcial registrado! **{qtd_ac}** aceitas. **{qtd_rest}** restantes ficam como pendente.")
-
-                    else:  # rejeitado
+                    else:
                         update_data = {"status": "rejeitado", "data_aceite": str(data_aceite)}
                         if obs_aceite:
                             motivo_atual = transf_raw.get("motivo") or ""
