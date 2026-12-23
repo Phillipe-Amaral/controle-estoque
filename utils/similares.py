@@ -41,6 +41,7 @@ SIMILAR_GROUPS: list[list[str]] = [
         'RACK 5U',
         'RACK 8U',
         'RACK PAREDE 6U',
+        'RACK OUTDOOR',
     ],
     # Roteadores Intelbras R3005/R3006 — canônico: INTELBRAS R3006MG
     [
@@ -80,6 +81,7 @@ CANONICAL.update({
     'RACK 5U':        'RACK 5U',
     'RACK 8U':        'RACK 5U',
     'RACK PAREDE 6U': 'RACK 5U',
+    'RACK OUTDOOR':   'RACK 5U',
     'INTELBRAS 3.005':   'INTELBRAS R3006MG',
     'INTELBRAS R3006MG': 'INTELBRAS R3006MG',
     'INTELBRAS R3006G-P': 'INTELBRAS R3010G-P',
