@@ -108,6 +108,55 @@ def load_topologia():
     df['kit_num'] = pd.to_numeric(df['kit_num'], errors='coerce')
     return df
 
+@st.cache_data(ttl=600)
+def load_baixas_reais():
+    """Baixas reais de execucao_itens agrupadas por (fase, uf, item_nome).
+    Usa execucoes (fase+inep) + circuitos_ri (inep→uf) para o join."""
+    sb = get_sb()
+    FASE_ALIAS_C = {'4.2 Adicional': '4.2 ADICIONAL', '4.2 adicional': '4.2 ADICIONAL'}
+
+    # execucoes → {id: (fase, inep)}
+    exec_rows, offset = [], 0
+    while True:
+        r = sb.table("execucoes").select("id,fase,codigo_inep").range(offset, offset+999).execute()
+        exec_rows.extend(r.data or []); offset += 1000
+        if len(r.data or []) < 1000: break
+    exec_map = {e["id"]: (
+        FASE_ALIAS_C.get(str(e.get("fase") or "").strip(), str(e.get("fase") or "").strip()),
+        str(e.get("codigo_inep") or "").strip()
+    ) for e in exec_rows}
+
+    # circuitos_ri → {inep: uf}
+    circ_rows, offset = [], 0
+    while True:
+        r = sb.table("circuitos_ri").select("codigo_inep,uf").range(offset, offset+999).execute()
+        circ_rows.extend(r.data or []); offset += 1000
+        if len(r.data or []) < 1000: break
+    inep_uf = {c.get("codigo_inep","").strip(): str(c.get("uf") or "").strip().upper() for c in circ_rows}
+
+    # itens → {id: nome normalizado}
+    itens_r = sb.table("itens").select("id,nome").execute()
+    id_to_nome = {i["id"]: _norm_item_nome(i["nome"]) for i in (itens_r.data or [])}
+
+    # execucao_itens
+    ei_rows, offset = [], 0
+    while True:
+        r = sb.table("execucao_itens").select("execucao_id,item_id,qtd").range(offset, offset+999).execute()
+        ei_rows.extend(r.data or []); offset += 1000
+        if len(r.data or []) < 1000: break
+
+    result: dict = {}
+    for ei in ei_rows:
+        info = exec_map.get(ei.get("execucao_id"))
+        if not info: continue
+        fase, inep = info
+        uf   = inep_uf.get(inep, "")
+        nome = id_to_nome.get(ei.get("item_id"), "OUTRO")
+        qtd  = float(ei.get("qtd") or 0)
+        key  = (fase, uf, nome)
+        result[key] = result.get(key, 0.0) + qtd
+    return result
+
 @st.cache_data(ttl=3600)
 def load_exec():
     df = _load_all('exec_inep_parceiro')
@@ -288,10 +337,12 @@ def _topo_escola(row, df_topo, fase_norm):
         result[fc] = result.get(fc, 0.0) + qtd
     return result
 
-def calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix):
-    """Visão consolidada fase×uf×item_nome com qtd e valor."""
+def calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix, baixas_reais=None):
+    """Visão consolidada fase×uf×item_nome com qtd e valor.
+    baixas_reais: dict {(fase,uf,item_nome):qtd} de execucao_itens reais.
+    Se fornecido, usa dados reais para escolas instaladas em vez de estimativa."""
     rows_prev  = {}   # (fase, uf, item_nome) → qtd prevista total
-    rows_baixa = {}   # (fase, uf, item_nome) → qtd baixada (instalados)
+    rows_baixa = baixas_reais or {}  # usa baixas reais se disponível
     rows_exec  = {}   # (fase, uf, item_nome) → qtd a executar
 
     for _, row in df_circ.iterrows():
@@ -309,7 +360,8 @@ def calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix):
         for item_nome, qtd in topo.items():
             rows_prev[(fase, uf, item_nome)] = rows_prev.get((fase, uf, item_nome), 0.0) + qtd
 
-        if instalado:
+        # Se não tiver baixas reais, estima via topologia (comportamento legado)
+        if instalado and not baixas_reais:
             cabo_real = float(row.get('cabo_metros') or 0)
             topo_b_fc = _topo_escola({
                 'kit_impl': row.get('kit_impl'), 'aps_impl': row.get('aps_impl'),
@@ -523,7 +575,8 @@ df_prev = calc_previsao(df_circ, df_exec, df_topo, desvio)
 with st.spinner("Calculando visão por fase e estado..."):
     try:
         compras_ri, fc_mix = load_compras_ri()
-        df_visao = calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix)
+        baixas_reais = load_baixas_reais()
+        df_visao = calc_visao_fase_uf(df_circ, df_topo, compras_ri, fc_mix, baixas_reais=baixas_reais)
     except Exception as e:
         df_visao = pd.DataFrame()
         st.warning(f"Visão fase×UF não disponível: {e}")
