@@ -129,10 +129,10 @@ def load_baixas_reais():
     # circuitos_ri → {inep: uf}
     circ_rows, offset = [], 0
     while True:
-        r = sb.table("circuitos_ri").select("codigo_inep,uf").range(offset, offset+999).execute()
+        r = sb.table("circuitos_ri").select("inep,uf").range(offset, offset+999).execute()
         circ_rows.extend(r.data or []); offset += 1000
         if len(r.data or []) < 1000: break
-    inep_uf = {c.get("codigo_inep","").strip(): str(c.get("uf") or "").strip().upper() for c in circ_rows}
+    inep_uf = {c.get("inep","").strip(): str(c.get("uf") or "").strip().upper() for c in circ_rows}
 
     # itens → {id: nome normalizado}
     itens_r = sb.table("itens").select("id,nome").execute()
