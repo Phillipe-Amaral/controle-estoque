@@ -7,6 +7,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from supabase import create_client
 from utils.tema_iuh import aplicar_tema, sidebar_logo, page_header
+from utils.similares import canonico
 
 def _br(v):
     """Formata número em padrão brasileiro: 1.234.567,89"""
@@ -27,10 +28,9 @@ def _brl(v):
         return str(v)
 
 def _norm_item_nome(nome):
-    """Normaliza nome de item: agrupa todas as variantes de RACK em 'RACK'."""
-    n = str(nome).upper().strip()
-    if 'RACK' in n: return 'RACK'
-    return str(nome).strip()
+    """Normaliza nome de item aplicando o canônico do grupo de similares."""
+    n = str(nome).strip()
+    return canonico(n)  # canonico() retorna upper; similares consolidados
 
 def _to_xlsx(df: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
@@ -172,7 +172,7 @@ def _item_to_funcao(nome):
     # Fixos estruturais
     if 'NOBREAK' in n:                          return 'NOBREAK'
     if 'RACK OUT' in n:                         return 'RACK OUTDOOR'
-    if 'RACK 5U' in n or 'RACK 8U' in n:       return 'RACK'
+    if 'RACK' in n:                             return 'RACK'
     if 'BANDEJA' in n:                          return 'BANDEJA'
     if 'ORGANIZ' in n:                          return 'ORGANIZADOR'
     if 'CABO' in n:                             return 'CABO'
