@@ -372,3 +372,34 @@ with tab3:
         df_show = df_grupo[["Parceiro","Fase","escolas","total_metros","total_aps","metros_por_ap"]].copy()
         df_show.columns = ["Parceiro","Fase","Escolas","Total Metros","Total APs","Metros/AP"]
         st.dataframe(df_show, use_container_width=True, hide_index=True)
+
+        # ── Alerta: INEPs instalados sem metragem de cabo preenchida ─────────
+        st.markdown("---")
+        st.markdown("#### ⚠️ INEPs Instalados Sem Metragem de Cabo")
+        st.caption("Escolas com Status Ativo/Instalado c/Pend. mas sem preenchimento da coluna 'Metragem Cabos' na planilha de Circuitos RI. Exporte a lista e cobre o preenchimento do parceiro.")
+
+        @st.cache_data(ttl=300)
+        def carregar_sem_cabo():
+            # Busca INEPs com cabo_metros nulo ou zero em circuitos_ri mas que são instalados
+            STATUS_INST = {"ativo", "instalado com pend.", "instalado com pendência"}
+            r_cri = fetch_all("circuitos_ri", "inep,status,parceiro,fabricante,fase_raw,uf,cabo_metros")
+            sem_cabo = [
+                r for r in r_cri
+                if str(r.get("status") or "").strip().lower() in STATUS_INST
+                and (r.get("cabo_metros") is None or r.get("cabo_metros") == 0)
+            ]
+            return pd.DataFrame(sem_cabo)[["inep","status","parceiro","fabricante","fase_raw","uf"]] if sem_cabo else pd.DataFrame()
+
+        df_sem_cabo = carregar_sem_cabo()
+        if df_sem_cabo.empty:
+            st.success("Todos os INEPs instalados têm metragem de cabo preenchida.")
+        else:
+            st.error(f"**{len(df_sem_cabo)} INEPs sem metragem de cabo preenchida**")
+            df_sem_cabo.columns = ["INEP","Status","Parceiro","Fabricante","Fase","UF"]
+            st.dataframe(df_sem_cabo, use_container_width=True, hide_index=True, height=300)
+            st.download_button(
+                "⬇ Exportar lista",
+                df_sem_cabo.to_csv(index=False).encode("utf-8"),
+                file_name="ineps_sem_cabo.csv",
+                mime="text/csv",
+            )
