@@ -152,11 +152,13 @@ def carregar_baixas():
 
     # Normaliza aliases de parceiros (mesmo fornecedor com nomes diferentes)
     _PARCEIRO_ALIAS = {
-        "HT2":                                          "ATTEND",
-        "AXIONTECH COMERCIO E SERVICOS EM TECNOLOGIA LTDA": "ATTEND",
-        "INOVASERVICE SOLUÇÕES":                        "IUH! NORDESTE",
-        "INOVASERVICE SOLUCOES":                        "IUH! NORDESTE",
-        "NUHDIGITAL LTDA":                              "IUH! NORDESTE",
+        "HT2":                                          "ATTEND SERVICE",
+        "AXIONTECH COMERCIO E SERVICOS EM TECNOLOGIA LTDA": "ATTEND SERVICE",
+        "ATTEND":                                       "ATTEND SERVICE",
+        "INOVASERVICE SOLUÇÕES":                        "INOVA",
+        "INOVASERVICE SOLUCOES":                        "INOVA",
+        "NUHDIGITAL LTDA":                              "INOVA",
+        "IUH! NORDESTE":                                "INOVA",
     }
     df["Parceiro_raw"] = df["parceiro"]
     df["parceiro"] = df["parceiro"].map(lambda p: _PARCEIRO_ALIAS.get(str(p).strip(), str(p).strip()))
